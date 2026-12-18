@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | **Proposed — awaiting approval.** No build work starts until this is approved. |
-| **Version** | 2.7 · 2026-11-26 |
+| **Version** | 2.9 · 2026-12-18 |
 | **Owner** | Eric Melgaard |
 | **Scope** | Three connected systems behind Operator Hub menus: the **product database** (what an item is), the **ETL server** (every call to Webtrition and POS sources) and **scheduling + validation** (where and when an item shows on smart labels and signage menu zones). Infrastructure, SQL tables, logic, APIs, security, service levels, UI representation and requirements for all three. |
 | **Source of truth** | This file: `MENU_PLATFORM_DESIGN.md` in the public repo [`ericmelgaard/menu-platform-spec`](https://github.com/ericmelgaard/menu-platform-spec). Rendered at https://ericmelgaard.github.io/menu-platform-spec/ (rebuilt on every push). Any rendered page is a copy of it. Change this file first, add a row to the change log, then rebuild. |
@@ -43,7 +43,7 @@ questions from it directly.
 | What must the UI show? | §15 UI representation, requirements `R-UI-*` |
 | What is the testable list of requirements? | §16 Requirements (every one traces to a section) |
 | In what order do we build, and how do we know a phase is done? | §17 Build plan |
-| Why was a choice made? | §18 Decisions (`D1`–`D67`) |
+| Why was a choice made? | §18 Decisions (`D1`–`D69`) |
 | What is still undecided? | §19 Open items and proposed decisions |
 
 **Instructions for AI agents using this document**
@@ -623,7 +623,8 @@ create table products (
   size_label   text,                        -- portion or POS size modifier (Cup, Bowl, Large)
   family_key   text,                        -- groups sizes: MRN, or POS parent item id; display only
   name_key     text not null,               -- normalized name, for the name check
-  status       text not null default 'active' check (status in ('active','inactive','retired')),
+  status       text not null default 'active' check (status in ('active','archived','retired')),
+                                            -- archived: archived at every store that has it (§10.5); retired: by hand
   first_seen   date, last_seen date,
   created_by   text not null,               -- 'etl', 'seed', or a user id
   check ((kind = 'retail') = (owner_level = 'concept'))
@@ -698,10 +699,17 @@ create table location_products (             -- each store's resolved product se
   sources         jsonb not null,           -- which link or level supplied each attribute
   available_days  smallint,                 -- bit 0 = Sunday; seen pattern in the current cycle
   meal_periods    int[], station_ids int[],
+  status          text not null default 'active' check (status in ('active','off_menu','archived')),  -- §10.5
+  off_menu_at     date,                     -- Webtrition: the day no active or upcoming template had it (§10.5)
+  last_seen       date,                     -- last date the store's source served it (any variant); for display only
+  last_used       date,                     -- custom and retail: last placed, shown, created or edited (§10.5)
+  archived_at     timestamptz,
+  archived_by     text,                     -- 'auto' or a user id
   version         bigint not null,
   resolved_at     timestamptz not null,
   primary key (store_id, product_id)
 );
+create index on location_products (store_id, status);
 
 create table location_product_variants (     -- each store's resolved variants; the product row above + variant differences
   store_id        uuid references stores,
@@ -875,11 +883,21 @@ create table source_cycles (                 -- Webtrition menu cycle per store
   rotation_days        int not null,        -- menu templates `duration` / cyclemenus `menuRotationPeriod`
   start_date           date, end_date date,  -- the template's active range
   next_play_date       date,
-  active               boolean not null,
+  active               boolean not null,    -- from the daily menu templates check (F1b)
+  ended_at             date,                -- the day the check found it no longer active
   detected_at          timestamptz not null, -- when WAND first saw it
   seeded_at            timestamptz,          -- null = seed still needed
   primary key (store_id, menu_collection_id)
 );
+
+create table template_products (             -- which products a store's menu template contains (§10.5)
+  store_id            uuid,
+  menu_collection_id  int,
+  product_id          uuid,
+  primary key (store_id, menu_collection_id, product_id),
+  foreign key (store_id, menu_collection_id) references source_cycles on delete cascade
+);
+create index on template_products (store_id, product_id);
 ```
 
 Freshness of a day = `now() - source_menu_days.fetched_at` compared with the policy's `max_age`.
@@ -1092,9 +1110,9 @@ for 30 days; `package_deliveries` keeps 8 weeks, like `shown_menus`.
 |---|---|---|---|
 | Dated Webtrition menu items | `source_menu_items`, `source_menu_days` | Today through next week, plus days fetched for future weeks until they're past `max_age` | Validation and planning only; Webtrition is the system of record |
 | POS staging catalog | `source_catalog_items` | Current catalog; gone items 30 days after `gone_at` | Mapping work and change detection |
-| Products (projections) | `products`, `product_links`, `product_source_values`, `product_values` | Indefinitely; inactive after two cycles unseen (Webtrition); retired by hand | Identity across dates and APIs |
+| Products (projections) | `products`, `product_links`, `product_source_values`, `product_values`, `location_products` | Per store: Not on the menu when no active or upcoming menu template contains it, archived 90 days later, purged 366 days after archiving (§10.5); retired by hand | Identity across dates and APIs, without unbounded growth |
 | Store product sets | `location_products` | Always current; rebuilt on change | Enrichment and fallback |
-| Menu cycles | `source_cycles` | Current and next template; older 1 year | Seeding and template detection |
+| Menu cycles | `source_cycles`, `template_products` | Current and next template; ended ones 1 year | Seeding, template detection, and deciding what is on the menu |
 | Schedules | `menu_weeks`, `menu_autofill_rules`, `scheduled_items` | Default Week always; weeks from 8 weeks back to the furthest future week created | History and planning |
 | Variant day links | `variant_day_links` | 8 weeks back, like schedules | What each scheduled variant matched, per date |
 | Resolved menus | `resolved_menus` | Today through next week | What endpoints read |
@@ -1135,7 +1153,7 @@ every dated row instead (§8, I13) would add about 25 MB per store for the cache
 - A daily job (F11) drops expired partitions, deletes past-window `source_menu_days`, deletes
   `menu_weeks` older than 8 weeks (their scheduled items cascade; links drop with their date
   partitions), and ages out catalog rows and terms.
-- Products are never deleted by retention.
+- Products are archived and purged per §10.5. Nothing else in retention deletes products.
 
 ### 10.4 Scale as an enterprise service
 
@@ -1162,6 +1180,51 @@ What makes it work at that scale:
 - **Service levels to measure:** validation lag per store (target: under `max_age`), push latency from a
   source change to the device, share of items `stale` / `unvalidated`, queue depth by priority.
 
+### 10.5 Products no longer on the menu: archive and purge
+
+Products a store's source stops serving (an expired menu template) build up. They're moved out of the
+way in steps, **per store** (the same product can be off the menu at one store and on it at another).
+The state lives on `location_products.status`.
+
+**On the menu is decided by the store's menu templates, not by a timer.** The daily menu templates
+check (F1b: WAND `GET /client/templates` or `cyclemenus`) says which templates are active or about to
+start at the store. `template_products` says which products each template contains (written by the
+seed and by validation from each item's `menuCollectionId`). A Webtrition product is on the menu while
+any active or upcoming template at the store contains it.
+
+| State | When | Effect |
+|---|---|---|
+| `active` | An active or upcoming menu template at the store contains it | Normal |
+| `off_menu` (**Not on the menu**) | The day the templates check finds no active or upcoming template containing it (`off_menu_at`) | Still listed and searchable; counted in the UI's "no longer on the menu" summary (§15.7) |
+| `archived` (**Archived**) | **90 days** after `off_menu_at`, or by hand (**Archive now**) any time after it's off the menu | Soft delete: out of lists, quick add, counts and the UI's product rows; found only in the Archived view and as "N archived match" in search. Nothing is deleted: links and `product_values` (all levels, product and variants) stay |
+| purged | **366 days** (a year and a day) after `archived_at` | Deleted for good (below) |
+
+- **Comes back on its own.** When a new template contains an `off_menu` or `archived` product, or the
+  ETL sees it again (`upsert-from-source` finds it by `company, mrn, portion`), the store's row goes
+  back to `active` with
+  every past edit in place. After a purge it's a new projection: new WAND id, no past edits.
+- **Never archived or purged while scheduled:** a scheduled item in the Default Week or any kept week, a variant
+  day link or a `shown_menus` row inside its retention keeps it `active` and unpurged (the UI shows it
+  as needing attention instead). The job skips and logs any it finds.
+- **Custom and retail products** have no source that stops serving them, so their clock is use: they're
+  archived after **90 days unused** (no `off_menu` step), or by hand, and purged by the same 366-day
+  rule. **Used** = on a target (a scheduled item in the Default Week or any kept week, a retail label, a
+  signage zone), or created or edited; `last_used` is the latest of those dates. A retail product still
+  in the POS catalog is archived the same way; its link and mapping stay and harvesting continues. They
+  come back only by hand (Restore, or adding one from search restores it first). A POS dropping an item
+  still only sets `gone_at` (F3).
+- **Purge, per store:** the store's `location_products` and `location_product_variants` rows and its
+  store-level `product_values`. **Company-wide:** when no store has the product any more and no concept
+  or company scheduled item references it, the `products` row, its variants, links, harvested values and
+  remaining `product_values`.
+- `products.status = 'archived'` when every store that has the product has archived it; `retired` stays
+  a by-hand state.
+- The day counts (90 / 366) are platform constants for now, not a setting.
+- If the templates check can't run (source down), nothing changes state: products only go off the menu
+  on a successful check.
+- Why: without it a store's product set only grows with every menu template, and so does every list,
+  search and UI payload built on it.
+
 ## 11. Logic flows
 
 ### F1 · Seed a store (Webtrition)
@@ -1175,7 +1238,8 @@ Runs at setup, and again whenever a new menu template becomes active (F1b). Not 
    projection (`family_key` = MRN), link it at the store's priority, save the mapped values. For each
    distinct MRN + portion + station + meal period, find or create its **variant** and save the menu item's
    name and price.
-4. Record days seen per variant. Rebuild `location_products`.
+4. Record days seen per variant and the template's products in `template_products`. Set those
+   products `active` at the store (§10.5). Rebuild `location_products`.
 5. Keep this week and next as the validation cache. Set `seeded_at`.
 
 ### F1b · Detect a new menu template
@@ -1185,8 +1249,11 @@ Runs at setup, and again whenever a new menu template becomes active (F1b). Not 
 2. **Daily check:** read the store's menu templates (WAND `GET /client/templates`, cached 24 h, cheap)
    or `cyclemenus`. A template that is newly active, or about to start (`start_date` / `next_play_date`
    within the next week) → record it and queue a `seed` job so its items exist before it plays.
-3. The seed (F1) runs for that template only. Older templates' projections age out on the
-   two-cycle rule.
+   A template no longer listed as active → set `active = false`, `ended_at` = today.
+3. The seed (F1) runs for that template only.
+4. **On the menu (§10.5):** after a successful check, products in no active or upcoming template at
+   the store go `off_menu` (`off_menu_at` = today), unless scheduled; products in one go back to
+   `active`.
 
 ### F2 · Validate here and now (ongoing, per policy)
 
@@ -1220,8 +1287,8 @@ Runs at setup, and again whenever a new menu template becomes active (F1b). Not 
 - **Force fresh:** queue a `force` job. If the policy allows it (`force_allowed`, quota, min interval),
   it runs first and the caller waits for it. If not, the job is `refused` and the caller gets `limited`
   with `last_ok_at` and `next_allowed_at`.
-- A projection unseen for **two cycles** becomes `inactive` (hidden from quick add, still searchable,
-  never removed while scheduled).
+- A projection goes Not on the menu when no active or upcoming menu template at the store contains it
+  (F1b) and is archived 90 days later, never while scheduled (§10.5).
 
 ### F3 · Pull a POS (ongoing)
 
@@ -1235,8 +1302,8 @@ Runs at setup, and again whenever a new menu template becomes active (F1b). Not 
    in the **staging catalog**. A projection is created only under an automatic import: the concept
    seed (`create_mode = 'seed'`) or `concept_source_rules.auto_import`.
 5. **Changed:** update `product_source_values` for linked items (price, out_of_stock…).
-6. **Gone:** set `gone_at`. The projection and its link stay. Retail projections never go inactive
-   because a POS dropped them.
+6. **Gone:** set `gone_at`. The projection and its link stay. Retail projections never go off the
+   menu or get archived because a POS dropped them; they're archived after 90 days unused (§10.5).
 7. Rebuild affected `location_products` and emit `product.changed`. A projection made from a size
    gets `family_key` = the parent item id.
 
@@ -1379,8 +1446,8 @@ policy's limits). Changed values flow through F9.
   validation and UI use keep data current.
 - **Saturday night rollover:** next week becomes this week; load the new next week.
 - **Retention:** as listed in §10: drop expired date partitions, delete past-window cache days, delete
-  weeks older than 8 weeks (scheduled items cascade; links drop with their date partitions). Products are never deleted, only marked
-  inactive or retired.
+  weeks older than 8 weeks (scheduled items cascade; links drop with their date partitions). Products are archived and purged per §10.5;
+  retired by hand.
 
 ### F12 · Deliver changes to endpoints
 
@@ -1444,6 +1511,7 @@ policy's limits). Changed values flow through F9.
 | `POST /products` · `PATCH /products/{id}/values?level=` | UI | Custom items, overrides at a level |
 | `POST /products/{id}/links` · `DELETE /products/{id}/links/{linkId}` | UI, ETL | Link, relink, change priority |
 | `POST /products/{id}/refresh` | UI, admin | Update one projection from its sources now (F9b) |
+| `POST /stores/{id}/products/archive {productIds}` · `POST /stores/{id}/products/restore {productIds}` | UI | Archive now / Restore (§10.5); refuses scheduled products and lists them |
 | `GET /stores/{id}/catalog?source&unmapped` | UI | Staging catalog at a location (often the lab store) |
 | `POST /concepts/{id}/maps` | Brand manager; a location when allowed | Map POS items to concept projections; covers every store on that POS |
 | `POST /concepts/{id}/products/from-catalog` | Brand manager; a location when allowed | Make a brand item from a staging catalog item |
@@ -1772,6 +1840,17 @@ proposed; final wording and components follow the Operator Hub UI style guide (`
 - Viewing and editing say which: the product (applies to every variant without its own value) or one
   variant. A variant shows which values it overrides.
 
+### 15.7 Products no longer on the menu
+
+- Products shows a summary of products **Not on the menu** (no active menu template has them) when there are any:
+  "312 products no longer on the menu · Archive now · Review", with the policy in one line ("Products
+  off the menu for 90 days are archived automatically. Archived products keep their edits and come back
+  if the menu serves them again. After a year in the archive they're deleted.").
+- **Archive now** confirms first (the count, and the scheduled ones that stay), then archives (§10.5).
+- An **Archived** view lists archived products with **Restore** and "Deletes on {date}".
+- On screen the words are "Not on the menu" and "Archived", never "stale" (`stale` is a freshness
+  state, §5.3).
+
 ## 16. Requirements
 
 Testable requirements. Each traces to the section, flow or decision that explains it. "Must" is
@@ -1827,7 +1906,8 @@ required for the phase named in §17.
 | R-PD-2 | A higher-level edit clears the same attribute below it | A company translation replaces a store's | F9, D4 |
 | R-PD-3 | Retail projections are concept-owned; Webtrition and custom company-owned | Ownership checks in §7.2 hold | D22 |
 | R-PD-4 | POS mapping once per concept covers every store on that POS | Map at the lab store; every store links | F4, D19, D21 |
-| R-PD-5 | Webtrition projections go inactive after two cycles unseen; retail never | An unseen item is hidden from quick add after two cycles | F2b, D16 |
+| R-PD-5 | Per store: Not on the menu when no active or upcoming menu template contains it, archived 90 days later or by hand, back to active when a template contains it again; never while scheduled; custom and retail archived after 90 days unused, restored by hand | When a template ends, its products in no other active template show Not on the menu the next day; 90 days later they're gone from lists and quick add; a new template with one brings it back with its edits. A custom item on no target for 90 days is archived | §10.5, F1b, D68, D69 |
+| R-PD-9 | Archived products are purged 366 days after archiving, per store, then company-wide when no store has them | A product archived 366 days ago is deleted; one still scheduled is skipped and logged | §10.5, D67 |
 | R-PD-6 | Name check before creating by hand | A duplicate custom name is refused | §7.2 |
 | R-PD-7 | On-demand refresh of one projection | "Update" pulls the recipe and changes values | F9b, D31 |
 | R-PD-8 | Variants inherit product values and can override them per level | A Grill + Lunch name override doesn't change Deli + Lunch; a product edit changes both where not overridden | §6, F6, D61 |
@@ -1889,6 +1969,7 @@ required for the phase named in §17.
 | R-UI-5 | Refresh now respects policy and shows `limited` | Matches §15.4 | §15.4 |
 | R-UI-6 | Past weeks are read only and shown as sent | Editing controls are absent on past days | §15.1 |
 | R-UI-7 | Retail mapping and device status screens per §15.5 | Matches §15.5 | §15.5 |
+| R-UI-11 | Products no longer on the menu: summary, Archive now, Archived view per §15.7 | Matches §15.7 | §15.7, D68 |
 
 ## 17. Build plan
 
@@ -1932,7 +2013,7 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D13 | Source data always flows in for mapped attributes unless overridden; each POS has an attribute map so POS can change | 11-25 |
 | D14 | Out of stock is an attribute; display rules are out of scope | 11-25 |
 | D15 | Default Week edits process immediately; editing a week that only follows the Default Week gives it its own schedule | 11-25 |
-| D16 | Webtrition projections go inactive after two cycles unseen; retail projections don't | 11-25 |
+| D16 | Webtrition projections go inactive after two cycles unseen; retail projections don't. (Superseded by D68) | 11-25 |
 | D17 | Retail projections come first, then links; a new POS is a mapping exercise, not an import | 11-25 |
 | D18 | Retail projections are seeded at the concept; a one-time import from the concept's first POS is optional | 11-25 |
 | D19 | POS mapping is done once at the concept, usually from a lab store; locations may make brand edits or brand items when allowed | 11-25 |
@@ -1986,6 +2067,8 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D65 | Other sources follow the same rule where possible: a POS item with size modifiers becomes one projection per size (`item\|modifier`), grouped by `family_key`. Done in ETL processing, not the UI | 11-25 |
 | D66 | A scheduled item (called a placement before v2.7) is one variant on one daypart page on **one day**: adding on a day creates that day only, Every day creates seven. Day states are `auto`, `on` and `hidden` (autofill only); turning a day off deletes that day's item. Replaces the weekly row with `on_mask` / `off_mask` | 11-26 |
 | D67 | The match to a source menu item is stored once per variant and date (`variant_day_links`), shared by every scheduled item with that variant that day; Default Week items find it by their variant and the actual date. Replaces per-item `variant_day_links` | 11-26 |
+| D68 | Products no longer on the menu, per store: Not on the menu per D69; archived (soft delete, edits kept, comes back when seen) 90 days later or by hand; purged a year and a day after archiving. Never while scheduled. Custom and retail products are archived after 90 days unused (not on any target, not created or edited) and restored by hand; same purge. Supersedes D16 | 12-03 |
+| D69 | Whether a Webtrition product is on the menu at a store is decided by the store's menu templates (daily check, F1b) and what each template contains (`template_products`), not by days unseen. Replaces the 28-day rule in v2.8 | 12-18 |
 
 ## 19. Open items and proposed decisions
 
@@ -2011,6 +2094,8 @@ build to the proposal until they're confirmed or changed.
 | Version | Date | Change |
 |---|---|---|
 | 1.0 | 2026-11-25 | Restructured as the reference for approval: infrastructure choices, full schema, flows F1–F11, APIs, build plan |
+| 2.9 | 2026-12-18 | Merged v2.7 (made on one machine) and v2.8 (made on another); v2.8's D67 renumbered D68. Not on the menu now comes from the daily menu templates check, not 28 days unseen: `template_products`, `source_cycles.ended_at`, `location_products.off_menu_at`, F1 / F1b steps, §10.5; archive 90 days after going off the menu. D69; R-PD-5 changed |
+| 2.8 | 2026-12-03 | Products no longer on the menu: per-store `location_products.status` (`active` / `off_menu` / `archived`), 28 / 90 / 366-day policy (custom and retail: 90 days unused, `last_used`), Archive now and Restore, purge (new §10.5, §15.7, archive / restore API); `products.status` `inactive` → `archived`; D68 (numbered D67 on GitHub) supersedes D16; R-PD-5 changed; R-PD-9, R-UI-11 |
 | 2.7 | 2026-11-26 | Scheduled items are per day: one variant on one daypart page on one day; adding on a day creates that day only, Every day creates seven; day states `auto` / `on` / `hidden`, turning a day off deletes it (§4.8). The menu item match is stored once per variant and date (`variant_day_links`), replacing `menu_item_links`. Placement renamed scheduled item (`menu_week_items` → `scheduled_items`). I12, §4, §6, §9, §10, F2, F5–F8, F11, F14, §12.3, §15.3; D66, D67 (D33 superseded); R-SCH-2, R-SCH-14, R-UI-10 |
 | 2.6 | 2026-11-25 | Portions are unique projections again (`company, mrn, portion`), each with its own station + daypart variants; `family_key` groups sizes. POS size modifiers become one projection per size in ETL processing (F3). Placement `portion` and variant `portions` removed. D64, D65; D60 and D63 partly superseded; R-ETL-10 |
 | 2.5 | 2026-11-25 | Open item P12 settled as D63: two portions at one station and daypart force a portion choice (placement `portion`, part of the match); a portion can settle the station; no duplicate items on a daypart page (unique indexes, `409`). R-SCH-13 |
