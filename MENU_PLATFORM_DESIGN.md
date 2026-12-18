@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | **Proposed — awaiting approval.** No build work starts until this is approved. |
-| **Version** | 2.9 · 2026-12-18 |
+| **Version** | 2.10 · 2026-12-18 |
 | **Owner** | Eric Melgaard |
 | **Scope** | Three connected systems behind Operator Hub menus: the **product database** (what an item is), the **ETL server** (every call to Webtrition and POS sources) and **scheduling + validation** (where and when an item shows on smart labels and signage menu zones). Infrastructure, SQL tables, logic, APIs, security, service levels, UI representation and requirements for all three. |
 | **Source of truth** | This file: `MENU_PLATFORM_DESIGN.md` in the public repo [`ericmelgaard/menu-platform-spec`](https://github.com/ericmelgaard/menu-platform-spec). Rendered at https://ericmelgaard.github.io/menu-platform-spec/ (rebuilt on every push). Any rendered page is a copy of it. Change this file first, add a row to the change log, then rebuild. |
@@ -547,6 +547,7 @@ almost all "no change"); stored rows keep answering when a source is down.
 | **Validation cache** | Dated Webtrition menu items, held by the ETL per day (§5, §10) |
 | **Validation response** | What the ETL returns for a store and dates: that day's menu items and their freshness. For Webtrition it is what the scheduler works from (§4) |
 | **Scheduled item** | A product (Webtrition: its variant) on a target's daypart page for **one day** (`scheduled_items`); Every day is seven. Called a *placement* before v2.7 |
+| **Served at** | How the UI shows variants: a product's stations and dayparts, each named "Station · Daypart" (§15.6) |
 | **Variant day link** | A variant matched to one date's menu item, with a link state (§4.3); shared by every scheduled item with that variant that day (`variant_day_links`) |
 | **Staging catalog** | What a POS sends that no one has mapped yet |
 | **Lab store** | A store a concept uses to set up and map POS catalogs |
@@ -1847,6 +1848,10 @@ proposed; final wording and components follow the Operator Hub UI style guide (`
   links to its other sizes (same `family_key`: Cup / Bowl, Small / Medium / Large).
 - Viewing and editing say which: the product (applies to every variant without its own value) or one
   variant. A variant shows which values it overrides.
+- **On screen, variants are "Served at".** "Variant" is the data term and isn't shown to staff: the
+  list is headed *Served at*, each variant is named by its station and daypart ("Grill · Lunch"),
+  counts read "Served at 3", and editing one is "Edit for Grill · Lunch". Avoid "serving", which
+  means serving size in nutrition.
 
 ### 15.7 Archived products
 
@@ -2105,6 +2110,7 @@ build to the proposal until they're confirmed or changed.
 | Version | Date | Change |
 |---|---|---|
 | 1.0 | 2026-11-25 | Restructured as the reference for approval: infrastructure choices, full schema, flows F1–F11, APIs, build plan |
+| 2.10 | 2026-12-18 | Variants are shown to staff as **Served at** ("Grill · Lunch"); "variant" is the data term only (glossary, §15.6). Avoid "serving" (serving size) |
 | 2.9 | 2026-12-18 | Merged v2.7 (made on one machine) and v2.8 (made on another); v2.8's D67 renumbered D68. Products are archived as soon as the daily menu templates check finds no active or upcoming template containing them (no 28-day timer, no Not on the menu step): `template_products`, `source_cycles.ended_at`, F1 / F1b steps, §10.5. Archived products are purged after 90 days, or 366 days if they have edits (`customized`, `purge_after`). §15.7 reworked. D69; R-PD-5, R-PD-9, R-UI-11 changed; P12 |
 | 2.8 | 2026-12-03 | Products no longer on the menu: per-store `location_products.status` (`active` / `off_menu` / `archived`), 28 / 90 / 366-day policy (custom and retail: 90 days unused, `last_used`), Archive now and Restore, purge (new §10.5, §15.7, archive / restore API); `products.status` `inactive` → `archived`; D68 (numbered D67 on GitHub) supersedes D16; R-PD-5 changed; R-PD-9, R-UI-11 |
 | 2.7 | 2026-11-26 | Scheduled items are per day: one variant on one daypart page on one day; adding on a day creates that day only, Every day creates seven; day states `auto` / `on` / `hidden`, turning a day off deletes it (§4.8). The menu item match is stored once per variant and date (`variant_day_links`), replacing `menu_item_links`. Placement renamed scheduled item (`menu_week_items` → `scheduled_items`). I12, §4, §6, §9, §10, F2, F5–F8, F11, F14, §12.3, §15.3; D66, D67 (D33 superseded); R-SCH-2, R-SCH-14, R-UI-10 |
