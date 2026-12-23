@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | **Proposed — awaiting approval.** No build work starts until this is approved. |
-| **Version** | 2.10 · 2026-12-18 |
+| **Version** | 2.11 · 2026-12-23 |
 | **Owner** | Eric Melgaard |
 | **Scope** | Three connected systems behind Operator Hub menus: the **product database** (what an item is), the **ETL server** (every call to Webtrition and POS sources) and **scheduling + validation** (where and when an item shows on smart labels and signage menu zones). Infrastructure, SQL tables, logic, APIs, security, service levels, UI representation and requirements for all three. |
 | **Source of truth** | This file: `MENU_PLATFORM_DESIGN.md` in the public repo [`ericmelgaard/menu-platform-spec`](https://github.com/ericmelgaard/menu-platform-spec). Rendered at https://ericmelgaard.github.io/menu-platform-spec/ (rebuilt on every push). Any rendered page is a copy of it. Change this file first, add a row to the change log, then rebuild. |
@@ -388,6 +388,31 @@ Each scheduled item is one day (D66). What people do on a week maps to rows like
   per day (D63).
 - **Order per day:** `position` and `source_sort` are on each day's item. The frozen order (F10) is
   already per date.
+
+### 4.9 Dayparts: which days an item follows on a page
+
+A page has a daypart; a product has the dayparts its source serves it in, each with its own days. A
+scheduled item uses the days of **the daypart it follows** (D70):
+
+| Item on the page | Follows | Stored |
+|---|---|---|
+| The page's daypart serves it (Lunch product, Lunch page) | The page's daypart | `follows_meal_period_id` null; variant from that daypart |
+| Added from another daypart (a Breakfast product on the Lunch page) | That daypart | `follows_meal_period_id` = Breakfast; variant from Breakfast's stations |
+| On a page its source doesn't serve, with no follow stored (paste, copy, older items) | Its own source daypart, the first in daypart order, worked out when read | Nothing extra; a save writes it |
+| Custom and retail products | Nothing: they have no source days | `state = 'on'` for the days they're on |
+
+- **Auto** shows it on the days the followed daypart serves it; **On** shows it anyway; **Off** deletes
+  that day (§4.8). The UI tags a followed item "Follows Breakfast".
+- If the source stops sending the followed daypart, the item has no days: it waits as Not available
+  until the daypart comes back or someone turns it On.
+- **All pages adds to every page, as Every day adds to every day.** One add puts the item on each daypart
+  page of the target: on a page whose daypart serves it, as usual; on every other page, following the
+  product's own daypart (the one picked in the pick list's daypart choice when it's one of the
+  product's, else one with no page on the target, such as All Day, else its first; D73). Pages already holding it are skipped. Its Off / Auto / On in All pages applies to
+  every page it's on.
+- **A daypart isn't a product attribute** (D72). Where a Webtrition product is served comes from its
+  schedule, and it isn't a local value (a product's dayparts can't be changed in WAND). Custom and retail products are offered at every daypart; the dayparts they show at are the
+  pages they're on (shown on the product, not set there).
 
 ## 5. Freshness and sync strategy
 
@@ -1403,7 +1428,9 @@ Runs at setup, and again whenever a new menu template becomes active (F1b). Not 
   1. Adding on a daypart page: the page's daypart is preselected. If the product has one station in that
      daypart, the variant is chosen (`variant_choice = 'inferred'`). Several stations: the person picks
      (`user`). It can always be changed.
-  2. Adding an item from another daypart: the variant must still be picked; nothing is assumed.
+  2. Adding an item from another daypart: it follows that daypart (§4.9, `follows_meal_period_id`) and its
+     variant comes from that daypart's stations, chosen as in rule 1: one station is chosen
+     (`inferred`), several are picked. A single serving location is never asked (D71).
   3. Autofill: the rule's station is known, and if that station serves one daypart the variant is known
      (`inferred`). If several autofill rules on the label offer the same product, autofill takes the
      first rule in order and marks it `review`; the label shows that action is needed.
@@ -1828,6 +1855,12 @@ proposed; final wording and components follow the Operator Hub UI style guide (`
 - Adding on a day adds it to that day only; adding in Every day adds all seven, Auto (§4.8). On the
   other days an item added on one day isn't on the page: the pick list offers it like any product, on
   that day's menu or not.
+- **All pages** (every daypart page of the target at once) adds to every page, following the product's
+  own daypart where a page's daypart doesn't serve it (§4.9). The pick list says where it goes before
+  the tap ("Adds to all 4 pages · follows Breakfast"); a followed item carries a "Follows Breakfast"
+  tag. Items on a page that aren't offered in scope (that day; in Every day, on no day) are listed
+  under a collapsed **Not available**, where On shows them anyway.
+- A single serving location (station + daypart) is chosen for the person, never asked (D71).
 - Every day shows each item once with its seven days, and Mixed where the days differ.
 
 ### 15.4 Freshness and sources
@@ -1985,6 +2018,7 @@ required for the phase named in §17.
 | R-UI-6 | Past weeks are read only and shown as sent | Editing controls are absent on past days | §15.1 |
 | R-UI-7 | Retail mapping and device status screens per §15.5 | Matches §15.5 | §15.5 |
 | R-UI-11 | Template-ended notice, Archived view with Has edits and delete dates, Archive now per §15.7 | Matches §15.7 | §15.7, D68 |
+| R-UI-12 | Following and All pages per §4.9 and §15.3 | A Lunch-only product added in All pages to a label with Breakfast, Lunch, Dinner pages is on all three, tagged "Follows Lunch" on Breakfast and Dinner, showing on Lunch's days; a product with one station there is added without a question; a custom product goes on every page | §4.9, §15.3, D70–D72 |
 
 ## 17. Build plan
 
@@ -2084,6 +2118,10 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D67 | The match to a source menu item is stored once per variant and date (`variant_day_links`), shared by every scheduled item with that variant that day; Default Week items find it by their variant and the actual date. Replaces per-item `variant_day_links` | 11-26 |
 | D68 | Products no longer on the menu, per store: archived at once per D69 (soft delete, edits kept, comes back when a template has it), or by hand; purged 90 days after archiving, or a year and a day if it has edits. Never archived while scheduled ahead. Custom and retail products are archived after 90 days unused (not on any target, not created or edited) and restored by hand; same purge. Supersedes D16 | 12-03 |
 | D69 | Whether a Webtrition product is on the menu at a store is decided by the store's menu templates (daily check, F1b) and what each template contains (`template_products`), not by days unseen. A product in no active or upcoming template is archived at once; there's no Not on the menu step. Replaces the 28-day rule in v2.8 | 12-18 |
+| D70 | A scheduled item follows a daypart's days: the page's when it serves the product, else the product's own (stored in `follows_meal_period_id`, or worked out when read for items without one). All pages adds to every page, as Every day adds to every day | 12-23 |
+| D71 | A single serving location is never asked: one station in the daypart (the page's or the followed one) is chosen (`inferred`), from any daypart. Replaces "nothing is assumed" for items from another daypart (F8 rule 2) | 12-23 |
+| D72 | A daypart isn't a product attribute. Webtrition products' dayparts come from their schedule; custom and retail products are offered at every daypart and show the dayparts of the pages they're on (no daypart setting) | 12-23 |
+| D73 | Which of a product's dayparts it follows on a page that doesn't serve it, when it has several: when added, the daypart picked in the pick list if it's the product's, else one with no page on the target (All Day), else the first in daypart order, stored as its follow. Items with no follow stored (pasted, copied, older) take the first in daypart order | 12-23 |
 
 ## 19. Open items and proposed decisions
 
@@ -2110,6 +2148,7 @@ build to the proposal until they're confirmed or changed.
 | Version | Date | Change |
 |---|---|---|
 | 1.0 | 2026-11-25 | Restructured as the reference for approval: infrastructure choices, full schema, flows F1–F11, APIs, build plan |
+| 2.11 | 2026-12-23 | Dayparts: a scheduled item follows a daypart's days (new §4.9); All pages adds to every page; a single serving location is never asked; a daypart isn't a product attribute, custom and retail products are offered at every daypart. F8 rule 2, §15.3; D70–D73; R-UI-12 |
 | 2.10 | 2026-12-18 | Variants are shown to staff as **Served at** ("Grill · Lunch"); "variant" is the data term only (glossary, §15.6). Avoid "serving" (serving size) |
 | 2.9 | 2026-12-18 | Merged v2.7 (made on one machine) and v2.8 (made on another); v2.8's D67 renumbered D68. Products are archived as soon as the daily menu templates check finds no active or upcoming template containing them (no 28-day timer, no Not on the menu step): `template_products`, `source_cycles.ended_at`, F1 / F1b steps, §10.5. Archived products are purged after 90 days, or 366 days if they have edits (`customized`, `purge_after`). §15.7 reworked. D69; R-PD-5, R-PD-9, R-UI-11 changed; P12 |
 | 2.8 | 2026-12-03 | Products no longer on the menu: per-store `location_products.status` (`active` / `off_menu` / `archived`), 28 / 90 / 366-day policy (custom and retail: 90 days unused, `last_used`), Archive now and Restore, purge (new §10.5, §15.7, archive / restore API); `products.status` `inactive` → `archived`; D68 (numbered D67 on GitHub) supersedes D16; R-PD-5 changed; R-PD-9, R-UI-11 |
