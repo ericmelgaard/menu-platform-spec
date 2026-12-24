@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | **Proposed — awaiting approval.** No build work starts until this is approved. |
-| **Version** | 2.11 · 2026-12-23 |
+| **Version** | 2.12 · 2026-12-24 |
 | **Owner** | Eric Melgaard |
 | **Scope** | Three connected systems behind Operator Hub menus: the **product database** (what an item is), the **ETL server** (every call to Webtrition and POS sources) and **scheduling + validation** (where and when an item shows on smart labels and signage menu zones). Infrastructure, SQL tables, logic, APIs, security, service levels, UI representation and requirements for all three. |
 | **Source of truth** | This file: `MENU_PLATFORM_DESIGN.md` in the public repo [`ericmelgaard/menu-platform-spec`](https://github.com/ericmelgaard/menu-platform-spec). Rendered at https://ericmelgaard.github.io/menu-platform-spec/ (rebuilt on every push). Any rendered page is a copy of it. Change this file first, add a row to the change log, then rebuild. |
@@ -37,13 +37,14 @@ questions from it directly.
 | What infrastructure do we need? | §3 Infrastructure choices, §10.4 Scale, §13 Security, §14 Service levels, requirements `R-INF-*` (§16) |
 | What SQL tables do we need? | §7 Product database, §8 ETL, §9 Scheduling, §10 Retention, requirements `R-DB-*` |
 | How does data stay fresh? What is cached, what is computed? | §5 Freshness and sync, §5.7 Compute on change, look up on read |
+| How does Webtrition data get in, and which stores are switched on? | §5.8 Webtrition workflows and the site list |
 | What does a device or partner receive? | §12.4 Menu response, §12.5 Offline package, §12.6 Errors and limits |
 | How does a specific behavior work? | §11 Logic flows (`F1`–`F15`) |
 | How do people, devices and services authenticate? | §13 Security and access |
 | What must the UI show? | §15 UI representation, requirements `R-UI-*` |
 | What is the testable list of requirements? | §16 Requirements (every one traces to a section) |
 | In what order do we build, and how do we know a phase is done? | §17 Build plan |
-| Why was a choice made? | §18 Decisions (`D1`–`D69`) |
+| Why was a choice made? | §18 Decisions (`D1`–`D88`) |
 | What is still undecided? | §19 Open items and proposed decisions |
 
 **Instructions for AI agents using this document**
@@ -146,7 +147,7 @@ flowchart TB
 |---|---|---|---|
 | I1 | **Three separate systems** (ETL, product DB, scheduling) | The product database serves many APIs and locations beyond menus. Scheduling only places items. Source calls stay in one place. | One combined menu service: mixes the system of record with scheduling, and source outages leak into the UI |
 | I2 | **ETL is an always-on service** answering direct calls. Background work runs on workers or a nightly job. | Rule: no slow DAGs in front of a UI. `validate` and `source-menu` are called while a person waits. | Airflow DAGs on the request path. Airflow is allowed only for the nightly batch. |
-| I3 | **Day-level validation cache in the ETL** (`source_menu_days`): 1-day pulls for here-and-now validation, 7-day pulls for planning | Freshness is per day; today can be re-validated every 15 minutes without re-pulling the week. WAND's wds route never caches items, so this *is* the cache, and it keeps a stale copy when a source is down. | Week snapshots only. Calling the source per request. Keeping dated Webtrition items long. |
+| I3 | **Day-level validation cache in the ETL** (`source_menu_days`): one day per call, for validation and for building weeks | Freshness is per day; today can be re-validated every 15 minutes without re-pulling the week. The wds route the players use never caches items, and the cached WAND route can be 8 days old (§5.8), so this *is* the cache, and it keeps a stale copy when a source is down. | Week snapshots only. Calling the source per request. Keeping dated Webtrition items long. |
 | I4 | **Product database behind a service request API** | Many callers (scheduling, ETL, other apps). Lets the product DB change inside without breaking callers. | Shared tables joined directly by scheduling |
 | I5 | **`location_products`: a resolved product set per store**, rebuilt on change | Enrichment for every item, the primary list for retail, and the fallback when Webtrition can't answer. A store works when sources are down. | Resolving through the source chain on every read |
 | I11 | **Webtrition scheduling reads the validation response first** (§4) | Webtrition is the system of record for what is on a menu on a date; WAND schedules and validates against that | Scheduling from the product database and only checking against Webtrition afterwards |
@@ -179,7 +180,7 @@ every 15 minutes is about 96 tiny runs per store per day, which Airflow's schedu
 Per-source rules (PAR once a day, forced pulls that still respect quotas, single-flight) don't map onto
 pools and priority weights, and policies that change at runtime fight DAGs defined in code. The core
 runs on an always-on service with a durable job queue (Postgres-backed such as pg-boss or Graphile
-Worker, or SQS / Redis). Airflow is acceptable only for the light scheduled batch: the daily template
+Worker, or SQS / Redis). Airflow is acceptable only for the light scheduled batch: the nightly template
 check, seeding, the Saturday rollover and retention.
 
 ## 4. Life of a menu item
@@ -250,9 +251,13 @@ different, so projecting it forward would suggest a menu that doesn't exist. Ins
 isn't published yet, the pick list falls back to product search, and each product's usual weekdays and
 meal periods (from `location_products`) are shown only as a hint.
 
+**Expected days (D78).** Inside a menu's own active range, a repeating menu can be shown ahead
+as `expected` until Webtrition is asked about the date (§5.8). Nothing is expected past the menu's end
+date, so the rule above still holds there.
+
 How a date counts as not published: Webtrition answers for the store and date with no menu data (wds
-returns no items, or its "no menu data" error). The ETL records the day as `not_published` in
-`source_menu_days` and re-checks it on the normal planning and validation schedule, so the date starts
+returns no items, or its "no menu data" error), **and a second check agrees** (§5.8: a timeout can look
+like an empty day). The ETL records the day as `not_published` in `source_menu_days` and re-checks it on the normal planning and validation schedule, so the date starts
 linking as soon as Webtrition publishes it.
 
 ### 4.4 How the link stays in place
@@ -424,8 +429,8 @@ refreshes and source limits fit together, and how validated changes reach endpoi
 | Request | Example | Granularity | Served from | Speed target |
 |---|---|---|---|---|
 | **Here and now** (validation) | Is today's lunch still right? | **1 day** (today; tomorrow near close) | Source, on the store's sync policy (Webtrition about every 15 min) | Background; endpoints never wait |
-| **Planning** (this week, next week) | Opening next week in the UI | 7 days per call | Day cache, refreshed when opened if older than its max age | Cache: instant |
-| **Future, not cached** | Opening a week 3 weeks out | The requested days | Source on demand, single-flight; kept briefly | One source call (seconds); UI shows a loading state, falls back to projections |
+| **Planning** (this week, next week) | Opening next week in the UI | 7 days, one day per call | Day cache, pre-built overnight and refreshed when opened if older than its max age | Cache: instant |
+| **Future, not cached** | Opening a week 3 weeks out | The requested days | Source on demand, single-flight; kept briefly | One call per day (seconds); UI shows `expected` items or a building message (§5.8) |
 | **Force fresh** | "Refresh now" in the UI, or an operator call | The requested days | Source now, bypassing the cache, **if the source policy allows it** | One source call; if not allowed, answer with the last sync time and when the next is allowed |
 
 Seeding a cycle (F1) is a fifth, bulk kind, and it runs only **at setup and when Webtrition activates a
@@ -462,6 +467,7 @@ Every resolved item carries how trustworthy its data is:
 | `stale` | Source data older than `max_age` (source down, quota used) | Yes, flagged; validation keeps retrying per policy |
 | `unvalidated` | No source data for that day yet (future date not fetched, new store) | Yes, from `location_products`; flagged. The link state is `planned` (§4.3) |
 | `limited` | A forced refresh was refused by the source policy | Yes; the UI says when the next pull is allowed |
+| `expected` | Not asked yet, but the menu's stored dates say the item should be served (§5.8, D78) | In planning views only, labeled Expected. The link state stays `planned`, so an Auto item doesn't show on an endpoint because of it |
 
 Rule: **endpoints always get something.** A source outage downgrades the state, never empties a menu.
 Validation still runs on its requirement and upgrades the state when the source returns.
@@ -469,7 +475,7 @@ Validation still runs on its requirement and upgrades the state when the source 
 ### 5.4 Patterns
 
 - **Day-level cache.** Source data is cached per store, source and service date (`source_menu_days`).
-  A 1-day validation replaces one day; a week load writes seven. Each day row has its own `fetched_at`,
+  A 1-day validation replaces one day; a week is built from seven one-day calls, each saved as it arrives. Each day row has its own `fetched_at`,
   so freshness is per day.
 - **Policy scheduler.** An always-on worker keeps `next_due_at` per store and source, and queues
   validation when due (inside the window, outside the quota limits). No DAGs.
@@ -557,6 +563,104 @@ are key lookups of stored rows; they compute only for dates outside the stored w
 Why: reads far outnumber changes (250,000 targets polling each minute is ~4,000 requests a second,
 while a Webtrition day changes a few times); writes stay small (a store's ~96 daily validations are
 almost all "no change"); stored rows keep answering when a source is down.
+
+### 5.8 Webtrition workflows and the site list
+
+**The playground is the reference for how menu data is used** (screens, scheduling, Served at), **not for how
+it's fetched** (D85). Its loading code was a stand-in; build fetching, caching and refreshing from this section.
+
+Webtrition data comes in through three separate workflows, so a slow or failed call in one never blocks
+the others (D74).
+
+| Workflow | Runs | Keeps | Route (D79) |
+|---|---|---|---|
+| **Product list** (F1, F1b) | At setup, when a menu template becomes active, found by the menu list check (below) | Products, their variants, and the dates each variant is offered (`variant_offered_days`) | WAND's cached route |
+| **Week build** (F2b) | Overnight for this week and next; on demand for later weeks | Slim dated rows, this week and next (`source_menu_items`) | WAND's cached route |
+| **Validation** (F2) | Today on the store's policy; other days when someone opens or uses them | Nothing new: it corrects the week build, one day at a time | Compass direct |
+
+**The first load is the only slow one (D75).** This week and next are pre-built overnight, then validated
+when someone uses them. If a week isn't ready, the UI says "Building your menu" and shows each day as it
+arrives.
+
+**Routes, as measured at one lab store on 2026-12-24.** They are estimates until tried at a real store.
+
+| Route | Behavior |
+|---|---|
+| WAND cached, `GET /services/webtrition/client/v2/menuitems` | Each day is cached for 8 days: about 4–6 s the first time, under 1 s after. Returns one row per recipe + station + meal period with `datesPlayed`. A several-day request fetches only its first day and **silently leaves out** other days that aren't cached, so ask for one day at a time. Failures come back as an empty day with no error |
+| Compass direct, `GET /v3/business_units/{unitId}/menu_items` | Live, about 4–6 s a day. Failures come back as errors. About 0.25 MB a day without allergens, nutrients and icons, about 4 MB with them |
+| WAND uncached, `POST /services/webtrition/client/wds` | The players' call. Live, about 6–8 s a day. A timeout can come back as an error, or as a success with no items |
+
+Things to handle on the cached route: it groups by recipe, station and meal period but **not portion**, so
+two portions served together become one row (check at a real store before relying on it), and its allergen
+list is filtered, so use the original allergen text.
+
+**Rules for every Webtrition call (D76, D77)**
+
+- **One store, one day per job**, two or three at a time. Multi-day requests fail at some stores. Only a
+  failed day is retried.
+- **An empty day is not believed the first time.** It never replaces a saved day, and is never recorded
+  as `not_published`, until a second check on a live route agrees.
+- A paged response is saved only when the number of items received matches the total it reports.
+- Validation asks for the light response and compares it. Full detail is fetched only for new or changed items.
+
+**Menu list check (D83, D84).** The store's menu templates say which menus exist and when they run. The
+request is always made **direct to Compass**: WAND's copy is cached for 24 hours, so it could hide a new menu
+for a day. At the lab store it took 0.3–0.7 s and 40 KB, small enough to run often.
+
+- **When:** with every validation run (about every 15 minutes in the store's window), when someone
+  opens a week, on Refresh now, and when a site is switched on. Openings within a minute share one check.
+- **A new menu is loaded as soon as it's seen.** Its product list is read ahead of other background work:
+  days in this week and next first, then the rest of its rotation. Items can be scheduled as each day arrives.
+- **These reads go direct to Compass, not through the cached route**, which may have saved the same days before
+  the menu existed. The same applies when a menu's start or end date changes.
+- **A menu that disappears** needs a second check that agrees before its products are archived (§10.5).
+- **An item added to an existing menu** doesn't change the menu list. It's found when its day is validated:
+  today on the policy, other days when someone opens the week or presses Refresh now.
+
+**Refresh now and opening a later week.** Both check the menu list first, then validate the days on screen
+direct with Compass. Items already saved stay visible while that runs.
+
+**Expected days (D78).** The product list stores dates, not menu items. For a date nobody has
+asked Webtrition about, a variant is expected when it was offered on the matching day of the menu's
+rotation (`rotation_days`), and only between the menu's start and end dates. Validation then confirms,
+adds or removes items. In the test, seven-day menus repeated exactly until their end date, but one menu
+served nothing on a holiday, which is why expected days always need validation.
+
+**Site list (D80).** Nothing in this section runs for a store unless it's switched on in the site list.
+
+- **Admin** has the page: every store with Webtrition settings, with its state, its last build and
+  last validation, and any error. Only people with Admin access can switch a site.
+- The list is filled from the stores' WAND integration settings (unit and location numbers). A store missing
+  either number is listed but can't be switched on.
+- The ETL checks the list itself before each job; hiding a button isn't enough.
+- **One site is switched on during the build stage**, and the ETL refuses a second (`max_enabled_sites`).
+- Switching a site off stops its jobs and keeps its data. Who switched it, and when, is recorded.
+
+**Retention (D86).** The product policy in §10.5 applies unchanged; the workflows add only short-lived data.
+
+| Data | Kept |
+|---|---|
+| Products and their Served at entries | While an active or upcoming menu contains them. Then archived at once, and purged after **90 days, or 366 days if they have edits** (P12) |
+| Dates offered | One cycle of each active or upcoming menu; deleted when the menu ends |
+| Built weeks (dated menu items) | This week and next; past days are dropped |
+| Later weeks someone opened | Until older than `max_age`, then fetched again when opened |
+| Expected days | Never stored; worked out from the dates offered |
+| Schedules and what was shown | 8 weeks back (§10.1) |
+
+- **Archiving needs proof.** A failed or empty menu list check changes nothing; a menu has to be missing in two
+  checks before its products are archived. Scheduled-ahead products are never archived.
+- **A menu that never serves anything adds no products**, because products come from the items it serves, not
+  from the menu list. This keeps out the catalog's old and unserved rows.
+- **Only the menu list decides (D88).** A product is archived when no active or upcoming menu contains it, never
+  because it wasn't served for some days or a cycle. An item dropped from a menu that keeps running stays
+  active until that menu ends, or until someone archives it by hand. It isn't offered on days Webtrition
+  no longer serves it.
+- **A site that's switched off** archives nothing, because its menus aren't being checked. Its dated menu
+  items still expire, and products already archived are still purged on time.
+
+**Growing past the first site (D81).** The build stage runs on Supabase. The platform moves to AWS before
+all Webtrition stores are switched on (about 150 have settings today). Keep menu logic in plain code,
+apart from Supabase-only features (Cron, Queues, Realtime), so only those parts are replaced.
 
 ## 6. Concepts and identities
 
@@ -910,7 +1014,7 @@ create table source_cycles (                 -- Webtrition menu cycle per store
   rotation_days        int not null,        -- menu templates `duration` / cyclemenus `menuRotationPeriod`
   start_date           date, end_date date,  -- the template's active range
   next_play_date       date,
-  active               boolean not null,    -- from the daily menu templates check (F1b)
+  active               boolean not null,    -- from the menu list check (F1b)
   ended_at             date,                -- the day the check found it no longer active
   detected_at          timestamptz not null, -- when WAND first saw it
   seeded_at            timestamptz,          -- null = seed still needed
@@ -926,6 +1030,31 @@ create table template_products (             -- which products a store's menu te
 );
 create index on template_products (store_id, product_id);
 ```
+
+```sql
+create table variant_offered_days (          -- dates a variant is offered, per menu (§5.8)
+  store_id            uuid,
+  menu_collection_id  int,
+  variant_id          uuid,
+  service_date        date not null,
+  seen_at             timestamptz not null, -- when a source last confirmed it
+  primary key (store_id, menu_collection_id, variant_id, service_date),
+  foreign key (store_id, menu_collection_id) references source_cycles on delete cascade
+);
+create index on variant_offered_days (store_id, service_date);
+
+create table etl_sites (                     -- the site list: which stores the ETL works for (§5.8)
+  store_id      uuid primary key,
+  source_system int  not null,
+  unit_id       text, location_id text,      -- from the store's WAND integration settings
+  enabled       boolean not null default false,
+  changed_by    text, changed_at timestamptz,
+  synced_at     timestamptz,                 -- when the WAND settings were last read
+  check (not enabled or (unit_id is not null and location_id is not null))
+);
+```
+
+`max_enabled_sites` is an ETL setting: 1 during the build stage (D80).
 
 Freshness of a day = `now() - source_menu_days.fetched_at` compared with the policy's `max_age`.
 
@@ -1140,6 +1269,8 @@ for 30 days; `package_deliveries` keeps 8 weeks, like `shown_menus`.
 | Products (projections) | `products`, `product_links`, `product_source_values`, `product_values`, `location_products` | Per store: archived as soon as no active or upcoming menu template contains it; purged 90 days after archiving, or 366 days if it has edits (§10.5); retired by hand | Identity across dates and APIs, without unbounded growth |
 | Store product sets | `location_products` | Always current; rebuilt on change | Enrichment and fallback |
 | Menu cycles | `source_cycles`, `template_products` | Current and next template; ended ones 1 year | Seeding, template detection, and deciding what is on the menu |
+| Offered dates | `variant_offered_days` | One rotation of each active or upcoming menu; removed when the menu ends | Expected days (§5.8) |
+| Site list | `etl_sites` | Always | Which stores the ETL works for |
 | Schedules | `menu_weeks`, `menu_autofill_rules`, `scheduled_items` | Default Week always; weeks from 8 weeks back to the furthest future week created | History and planning |
 | Variant day links | `variant_day_links` | 8 weeks back, like schedules | What each scheduled variant matched, per date |
 | Resolved menus | `resolved_menus` | Today through next week | What endpoints read |
@@ -1213,8 +1344,8 @@ Products a store's source stops serving (an expired menu template) build up. The
 way in steps, **per store** (the same product can be off the menu at one store and on it at another).
 The state lives on `location_products.status`.
 
-**On the menu is decided by the store's menu templates, not by a timer.** The daily menu templates
-check (F1b: WAND `GET /client/templates` or `cyclemenus`) says which templates are active or about to
+**On the menu is decided by the store's menu templates, not by a timer.** The menu list
+check (F1b, direct from Compass) says which templates are active or about to
 start at the store. `template_products` says which products each template contains (written by the
 seed and by validation from each item's `menuCollectionId`). A Webtrition product is on the menu while
 any active or upcoming template at the store contains it.
@@ -1253,6 +1384,7 @@ any active or upcoming template at the store contains it.
   remaining `product_values`.
 - `products.status = 'archived'` when every store that has the product has archived it; `retired` stays
   a by-hand state.
+- A product dropped from a menu that is still running stays active until that menu ends (§5.8, D88).
 - The day counts (90 / 366) are platform constants for now, not a setting (Proposed — confirm, P12).
 - If the templates check can't run (source down), nothing changes state: products are only archived
   after a successful check.
@@ -1263,16 +1395,16 @@ any active or upcoming template at the store contains it.
 
 ### F1 · Seed a store (Webtrition)
 
-Runs at setup, and again whenever a new menu template becomes active (F1b). Not on a schedule.
+Runs when a site is switched on (§5.8), and again whenever a new menu template becomes active (F1b). Not on a schedule.
 
 1. Read menu templates / `cyclemenus` for the active template's cycle length (usually 28 days), range
    and next play date. Save to `source_cycles`.
-2. Pull that many days from wds (4 calls of 7 days, `allergenMenu: "all"`).
+2. Pull that many days, **one day per call**, two or three at a time (§5.8), with allergen menus included.
 3. For each distinct MRN + portion, call `upsert-from-source`: find or create the **company**
    projection (`family_key` = MRN), link it at the store's priority, save the mapped values. For each
    distinct MRN + portion + station + meal period, find or create its **variant** and save the menu item's
    name and price.
-4. Record days seen per variant and the template's products in `template_products`. Set those
+4. Record the dates each variant is offered (`variant_offered_days`), its usual weekdays, and the template's products in `template_products`. Set those
    products `active` at the store (§10.5). Rebuild `location_products`.
 5. Keep this week and next as the validation cache. Set `seeded_at`.
 
@@ -1280,8 +1412,8 @@ Runs at setup, and again whenever a new menu template becomes active (F1b). Not 
 
 1. **During validation (F2):** a pulled day contains a `menuCollectionId` not in `source_cycles` →
    record it and queue a `seed` job.
-2. **Daily check:** read the store's menu templates (WAND `GET /client/templates`, cached 24 h, cheap)
-   or `cyclemenus`. A template that is newly active, or about to start (`start_date` / `next_play_date`
+2. **Menu list check:** read the store's menu templates direct from Compass (`menu_templates`), with every
+   validation run, when a week is opened and on Refresh now (§5.8). A template that is newly active, or about to start (`start_date` / `next_play_date`
    within the next week) → record it and queue a `seed` job so its items exist before it plays.
    A template no longer listed as active → set `active = false`, `ended_at` = today.
 3. The seed (F1) runs for that template only.
@@ -1295,7 +1427,8 @@ Runs at setup, and again whenever a new menu template becomes active (F1b). Not 
    `validate` job (Webtrition: today only, `validate_days = 1`; near close, tomorrow too).
 2. The worker checks the rate limiter (`next_allowed_at`, `daily_quota`). If not allowed, it waits; the
    data stays as is and turns `stale` once past `max_age`.
-3. Pull the day(s) (wds POST, `Days=1`, `allergenMenu: "all"`). Single-flight: a job already queued for
+3. Pull the day(s), one day per call, on a live route (§5.8), with allergen menus included. An empty day is
+   checked a second time before it counts. Single-flight: a job already queued for
    the same store and days is reused.
 4. Compare the payload hash with `source_menu_days`:
    - **same:** update `fetched_at` only (now `validated`);
@@ -1312,13 +1445,13 @@ Runs at setup, and again whenever a new menu template becomes active (F1b). Not 
 ### F2b · Planning, uncached and forced requests
 
 - **Planning (this week, next week):** read `source_menu_days`. Days past `max_age` are returned at
-  once and a `warm` job (7-day pull) is queued. Opening a week in the UI is what keeps planning data
-  current; there is no nightly warm-up.
-- **Future week not cached:** queue a `ui_uncached` job for those days and wait up to a timeout
-  (~5 s). On time: resolve as `validated`. On timeout or failure: resolve from `location_products`
+  once and `warm` jobs (one per day) are queued. This week and next are pre-built overnight for sites that
+  are switched on (D75), so opening a week validates it instead of loading it.
+- **Future week not cached:** show `expected` items at once (§5.8), queue a `ui_uncached` job per day and
+  replace each day as it arrives. Callers that need a finished answer wait up to a timeout (~5 s). On time: resolve as `validated`. On timeout or failure: resolve from `location_products`
   as `unvalidated` and update when the job finishes. Those days are dropped once older than `max_age`
   unless they fall in this week or next.
-- **Force fresh:** queue a `force` job. If the policy allows it (`force_allowed`, quota, min interval),
+- **Force fresh:** check the menu list (F1b), then queue a `force` job. If the policy allows it (`force_allowed`, quota, min interval),
   it runs first and the caller waits for it. If not, the job is `refused` and the caller gets `limited`
   with `last_ok_at` and `next_allowed_at`.
 - A projection is archived as soon as no active or upcoming menu template at the store contains it
@@ -1367,8 +1500,9 @@ Runs at setup, and again whenever a new menu template becomes active (F1b). Not 
    demand, §5.1). This is the list of what can be scheduled, per date and meal period. Enrich it with
    product values from the product database (one bulk lookup by variant). Dates Webtrition hasn't
    published get **no pick list**: they're marked "not published yet" and items can be added from product
-   search only, with links `planned` (D59). Dates not fetched yet (timeout, source down) fall back the
-   same way, marked `unvalidated`.
+   search only, with links `planned` (D59). Dates not fetched yet show their
+   `expected` items inside the menu's active range (§5.8); otherwise they fall back the same way, marked
+   `unvalidated`.
 4. **Retail target:** no source call. Category rules and the item list read the product database.
 5. Match the variants scheduled on each date and write `variant_day_links` (§4.4); a variant already
    matched for that date and fetch is reused.
@@ -1478,8 +1612,8 @@ policy's limits). Changed values flow through F9.
 
 ### F11 · Nightly, rollover, retention
 
-- **Daily:** menu template check for every Webtrition store (F1b). No nightly re-seed or warm-up;
-  validation and UI use keep data current.
+- **Daily:** menu list check for every site that is switched on (F1b), then pre-build any missing day of
+  this week and next (§5.8). No nightly re-seed.
 - **Saturday night rollover:** next week becomes this week; load the new next week.
 - **Retention:** as listed in §10: drop expired date partitions, delete past-window cache days, delete
   weeks older than 8 weeks (scheduled items cascade; links drop with their date partitions). Products are archived and purged per §10.5;
@@ -1566,6 +1700,8 @@ policy's limits). Changed values flow through F9.
 | `PUT /sync-policies/{source}[?store]` | Admin | Change a source's policy (§5.2) |
 | `POST /seed {store[, menuCollectionId]}` | Setup, F1b | Seed one menu template (F1) |
 | `POST /harvest {productId}` | Product DB (F9b) | Harvest one product's links now |
+| `GET /sites` | Admin | The site list with state, last build, last validation and last error (§5.8) |
+| `PUT /sites/{store} {enabled}` | Admin | Switch a site on or off; `409` past `max_enabled_sites` or when its unit or location number is missing |
 
 ### 12.3 Scheduling
 
@@ -1867,6 +2003,9 @@ proposed; final wording and components follow the Operator Hub UI style guide (`
 
 - A "Refresh now" action that respects the source policy and shows `limited` when refused.
 - Sync status per source: last pull, last success, next due, next allowed, last error.
+- A week that isn't ready says "Building your menu" and fills in day by day (§5.8).
+- `expected` items are labeled Expected. If validation removes one that is scheduled, it's flagged `missing`.
+- Admin's site list shows which stores are switched on (§5.8).
 
 ### 15.5 Retail and devices
 
@@ -1937,7 +2076,7 @@ required for the phase named in §17.
 |---|---|---|---|
 | R-ETL-1 | Seed one menu cycle at setup and when a new template becomes active | A new store has projections for its cycle; a new template triggers one seed | F1, F1b, D29 |
 | R-ETL-2 | Here-and-now validation pulls one day on each store's policy | Today is re-pulled every 15 min for Webtrition inside its window | F2, D24 |
-| R-ETL-3 | Uncached dates are pulled on demand with a ~5 s wait, then fall back | A week 3 weeks out loads; with Webtrition blocked it shows `unvalidated` | F2b, D27 |
+| R-ETL-3 | Uncached dates are pulled on demand with a ~5 s wait, then fall back | A week 3 weeks out loads; with Webtrition blocked it shows `expected` inside the menu's range, otherwise `unvalidated` | F2b, D27 |
 | R-ETL-4 | Forced refresh respects the policy | A forced PAR pull after the daily one returns `limited` with `nextAllowedAt` | F2b, D25 |
 | R-ETL-5 | Source outages keep the last data, marked `stale` | Block the source; menus still return, flagged | §5.3, D26 |
 | R-ETL-6 | Change detection by hash; only changes trigger re-resolving | An unchanged pull writes only `fetched_at` | §5.4 |
@@ -1945,6 +2084,13 @@ required for the phase named in §17.
 | R-ETL-8 | POS items wait in the staging catalog unless mapped or auto-imported | A new unmapped POS item creates no product | F3, D20 |
 | R-ETL-9 | `allergenMenu: "all"` on every wds call | Retail Allergen menus return items | §5.1, F1 |
 | R-ETL-10 | POS items with size modifiers become one catalog entry and projection per size, grouped by `family_key` | A fountain drink with S/M/L gives three catalog entries and, once mapped, three projections | F3, D65 |
+| R-ETL-11 | Webtrition jobs run only for stores switched on in the site list, checked by the ETL | A job for a store that is off is refused; switching on a second site returns `409` during the build stage | §5.8, D80 |
+| R-ETL-12 | One store and one day per Webtrition call; only failed days are retried | Block one day of a week: the other six are saved, and only that day is asked for again | §5.8, D76 |
+| R-ETL-13 | An empty day never replaces a saved day until a second live check agrees | Return an empty success for a day with items: the saved items stay | §5.8, D77 |
+| R-ETL-14 | This week and next are pre-built overnight for switched-on sites | The first open of the morning reads the cache; no source call is waited on | F11, D75 |
+| R-ETL-15 | Expected days come from stored dates and stop at the menu's end date | A week inside the range shows Expected items; the day after the end date shows none | §5.8, D78 |
+| R-ETL-16 | A new menu is found by the direct menu list check and loaded at once | Add a menu at a test store: it is seeded after the next check, this week's days first, without using the cached route | §5.8, F1b, D83 |
+| R-ETL-17 | A failed, empty or single menu list check never archives products | Return an empty menu list once: nothing changes state | §5.8, D86 |
 
 ### 16.4 Products (`R-PD`)
 
@@ -1967,7 +2113,7 @@ required for the phase named in §17.
 | R-SCH-1 | Webtrition scheduling works from the validation response | The pick list for a date equals that date's menu items for the meal period | §4.1, D32 |
 | R-SCH-2 | Scheduled items never store a menu item id; links are stored once per variant and date | Two targets with the same variant on Dec 15 read one link row | §4.4, D67 |
 | R-SCH-3 | `planned` becomes `linked` automatically when the date is published | A future scheduled item turns `linked` after the date is fetched, with no edit | §4.3 |
-| R-SCH-11 | No predicted menus for unpublished dates; those days are recorded `not_published` and re-checked | A date with no Webtrition menu returns no pick list and a `not_published` day row | §4.3, D59 |
+| R-SCH-11 | No predicted menus for unpublished dates (expected days stop at the menu's end date, D78); those days are recorded `not_published` and re-checked | A date with no Webtrition menu returns no pick list and a `not_published` day row | §4.3, D59 |
 | R-SCH-4 | Scheduled items for a date: own schedule, then recurring, then Default Week | The Thu–Mon example in §12.4 resolves per date | §4.7, F13 |
 | R-SCH-5 | Default Week edits apply at once to every week that follows it | Edit the Default Week; next week (no row) shows it immediately | F7, D15 |
 | R-SCH-6 | First edit of a following week creates its own schedule | The week gets a row and the Override marker | F7 |
@@ -2028,7 +2174,7 @@ Each phase is reviewed before the next starts.
 |---|---|---|
 | **0. Approve** | This document | Approved; status changed above |
 | **1. Schemas** | `product`, `etl`, `schedule` schemas with §7–9 tables in the playground Supabase; hierarchy and one demo store | Migration applies cleanly; RLS stays open for the playground. Covers R-DB-1–5, R-DB-7 |
-| **2. ETL Webtrition** (R-INF-2, R-INF-3, R-ETL-1–7, R-ETL-9) | `populate-menu-data` becomes the ETL: `seed` (F1), new template detection (F1b), sync policies, scheduler, queue and rate limiter, validate here and now (F2), cached / uncached / forced (F2b), `source-menu`, `validate` | Demo store seeded for one cycle; today re-validated every 15 min; a forced refresh and an uncached future week both work; projections in `location_products` |
+| **2. ETL Webtrition** (R-INF-2, R-INF-3, R-ETL-1–7, R-ETL-9, R-ETL-11–17) | `populate-menu-data` becomes the ETL: `seed` (F1), new template detection (F1b), sync policies, scheduler, queue and rate limiter, validate here and now (F2), cached / uncached / forced (F2b), `source-menu`, `validate` | First a small proof: one function, one lab day, one table, showing that Compass accepts calls from Supabase and a large day fits its limits. Then: one site switched on from Admin's list and seeded for one cycle; today re-validated every 15 min; a forced refresh and an uncached future week both work; projections in `location_products` |
 | **3. Product DB API** (R-PD-1–3, R-PD-5–7) | RPC functions for §12.1 (search, upsert-from-source, overrides, links); `product.changed` via `pg_notify` | Search returns available and unavailable items; an override shows up in `location_products` |
 | **4. Scheduling core** (R-SCH-*, R-API-1–4, R-API-7, R-INF-5–7) | Targets, Default Week, weeks, scheduled items, `variant_day_links`, `shown_menus`; F5–F7, F10, F12, F13; `resolved_menus`, change feed, `GET /menus` with ETag; retention job (§10) | Existing demo schedules migrated and resolving the same as today's UI; a future-week scheduled item goes `planned` → `linked`; a source change during the day shows in the change feed |
 | **5. UI switch-over** (R-UI-1–6) | UI reads and writes through scheduling and product functions; week resolution moved out of `src/lib/weekSchedule.ts` / `deviceWeekProjection.ts` | Smart Labels and Products work on the new tables; old tables dropped |
@@ -2074,10 +2220,10 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D24 | Here-and-now validation pulls one day (today) on each source's sync policy; Webtrition about every 15 minutes, and it can be forced | 11-25 |
 | D25 | Each source has a sync policy in data (interval, max age, min interval, quota, force allowed, window); POS limits like PAR's one sync a day are respected even for forced pulls | 11-25 |
 | D26 | When a source is down or limited, cached data is used and marked stale; validation keeps trying per its requirement; menus never go empty | 11-25 |
-| D27 | Future dates that aren't cached are fetched on demand with a short wait, then fall back to unvalidated projection data | 11-25 |
+| D27 | Future dates that aren't cached are fetched on demand with a short wait, then fall back to unvalidated projection data (D78: expected days first) | 11-25 |
 | D28 | Validated changes reach endpoints automatically: change feed, webhooks, and ETag / since polling | 11-25 |
 
-| D29 | Seeding runs at setup and when a new menu template becomes active; no scheduled re-seed or nightly warm-up | 11-25 |
+| D29 | Seeding runs at setup and when a new menu template becomes active; no scheduled re-seed. (Its "no nightly warm-up" part is superseded by D75) | 11-25 |
 | D30 | Menu item validation keeps projections current after the seed; UI interaction refreshes planning data | 11-25 |
 | D31 | A person can update a single projection on demand (e.g. to see a recipe change) | 11-25 |
 | D32 | For Webtrition targets the scheduler works from the validation response; the product database enriches it and is the fallback | 11-25 |
@@ -2107,7 +2253,7 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D56 | Errors, paging, rate limits and `If-Match` edit safety per §12.6 | 11-25 |
 | D57 | This document is shared as the build reference for people and AI agents; requirements in §16 trace to it | 11-25 |
 | D58 | The product database, ETL and scheduling are specified in one connected document (`MENU_PLATFORM_DESIGN.md` in `menu-platform-spec`) because they share identities, events and data | 11-25 |
-| D59 | No pretend menus: for dates Webtrition hasn't published, the UI says so and offers product search with usual days as a hint; the current cycle is never projected forward | 11-25 |
+| D59 | No pretend menus: for dates Webtrition hasn't published, the UI says so and offers product search with usual days as a hint; the current cycle is never projected past its menu's end date (D78: expected days inside it) | 11-25 |
 | D60 | Each station + daypart a Webtrition product is served at is a variant; station and daypart are always joined. Matching is by the variant. (Its "portion is not identity" part is superseded by D64) | 11-25 |
 | D61 | Variants inherit the product's values and can override them at each level; a product edit applies to every variant that doesn't override that attribute | 11-25 |
 | D62 | Every Webtrition scheduled item names a variant. Logic picks it when it can (page daypart, single station, autofill rule); autofill choosing among several marks it for review | 11-25 |
@@ -2117,11 +2263,26 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D66 | A scheduled item (called a placement before v2.7) is one variant on one daypart page on **one day**: adding on a day creates that day only, Every day creates seven. Day states are `auto`, `on` and `hidden` (autofill only); turning a day off deletes that day's item. Replaces the weekly row with `on_mask` / `off_mask` | 11-26 |
 | D67 | The match to a source menu item is stored once per variant and date (`variant_day_links`), shared by every scheduled item with that variant that day; Default Week items find it by their variant and the actual date. Replaces per-item `variant_day_links` | 11-26 |
 | D68 | Products no longer on the menu, per store: archived at once per D69 (soft delete, edits kept, comes back when a template has it), or by hand; purged 90 days after archiving, or a year and a day if it has edits. Never archived while scheduled ahead. Custom and retail products are archived after 90 days unused (not on any target, not created or edited) and restored by hand; same purge. Supersedes D16 | 12-03 |
-| D69 | Whether a Webtrition product is on the menu at a store is decided by the store's menu templates (daily check, F1b) and what each template contains (`template_products`), not by days unseen. A product in no active or upcoming template is archived at once; there's no Not on the menu step. Replaces the 28-day rule in v2.8 | 12-18 |
+| D69 | Whether a Webtrition product is on the menu at a store is decided by the store's menu templates (menu list check, F1b) and what each template contains (`template_products`), not by days unseen. A product in no active or upcoming template is archived at once; there's no Not on the menu step. Replaces the 28-day rule in v2.8 | 12-18 |
 | D70 | A scheduled item follows a daypart's days: the page's when it serves the product, else the product's own (stored in `follows_meal_period_id`, or worked out when read for items without one). All pages adds to every page, as Every day adds to every day | 12-23 |
 | D71 | A single serving location is never asked: one station in the daypart (the page's or the followed one) is chosen (`inferred`), from any daypart. Replaces "nothing is assumed" for items from another daypart (F8 rule 2) | 12-23 |
 | D72 | A daypart isn't a product attribute. Webtrition products' dayparts come from their schedule; custom and retail products are offered at every daypart and show the dayparts of the pages they're on (no daypart setting) | 12-23 |
 | D73 | Which of a product's dayparts it follows on a page that doesn't serve it, when it has several: when added, the daypart picked in the pick list if it's the product's, else one with no page on the target (All Day), else the first in daypart order, stored as its follow. Items with no follow stored (pasted, copied, older) take the first in daypart order | 12-23 |
+| D74 | The product list, the week build and validation are separate workflows | 12-24 |
+| D75 | This week and next are cached and pre-built overnight, then validated on use, so a week is slow only once; until it's ready the UI says "Building your menu". Replaces "no nightly warm-up" in D29 | 12-24 |
+| D76 | Webtrition is asked for one store and one day per call, because multi-day requests fail at some stores | 12-24 |
+| D77 | An empty day never replaces saved data until a second live check agrees | 12-24 |
+| D78 | Expected days: inside a menu's active range, dates not yet asked about are shown from the stored offered dates, labeled Expected | 12-24 |
+| D79 | WAND's cached route for the product list and week build; Compass direct for validation and new menus. Before a real store is switched on, confirm Compass allows this use of the keys, held on the server only | 12-24 |
+| D80 | Admin keeps the site list; the ETL works only for sites switched on there. One site during the build stage | 12-24 |
+| D81 | The platform moves to AWS before all Webtrition stores are switched on | 12-24 |
+| D82 | The product database, ETL tables and site list live in Studio's project; Admin and Operator Hub reach them through its API | 12-24 |
+| D83 | A new menu's items are loaded as soon as the menu is seen, ahead of other background work, reading direct from Compass | 12-24 |
+| D84 | The menu list is always read direct from Compass, with every validation run, on opening a week and on Refresh now. Replaces the daily check in D69 | 12-24 |
+| D85 | `OpHub_Playground` is the source of truth for how menu data is used, not for how it's fetched, cached or refreshed; this document is | 12-24 |
+| D86 | The product retention policy (D68, D69) applies to everything the Webtrition workflows load; offered dates last one cycle, and expected days are never stored | 12-24 |
+| D87 | The lab store is switched on first, then one real store | 12-24 |
+| D88 | Archiving follows only the menu list and which menus are active or upcoming, never how long an item went unserved | 12-24 |
 
 ## 19. Open items and proposed decisions
 
@@ -2148,6 +2309,7 @@ build to the proposal until they're confirmed or changed.
 | Version | Date | Change |
 |---|---|---|
 | 1.0 | 2026-11-25 | Restructured as the reference for approval: infrastructure choices, full schema, flows F1–F11, APIs, build plan |
+| 2.12 | 2026-12-24 | Webtrition workflows and the site list (new §5.8): product list, week build and validation are separate; overnight pre-build; one day per call; empty days checked twice; expected days; routes; one site at a time from Admin; AWS before all sites. `variant_offered_days`, `etl_sites`; `GET /sites`, `PUT /sites`; F1, F2, F2b, F5, F11; menu list check direct from Compass; D74–D88; retention for the new data; R-ETL-11–17 |
 | 2.11 | 2026-12-23 | Dayparts: a scheduled item follows a daypart's days (new §4.9); All pages adds to every page; a single serving location is never asked; a daypart isn't a product attribute, custom and retail products are offered at every daypart. F8 rule 2, §15.3; D70–D73; R-UI-12 |
 | 2.10 | 2026-12-18 | Variants are shown to staff as **Served at** ("Grill · Lunch"); "variant" is the data term only (glossary, §15.6). Avoid "serving" (serving size) |
 | 2.9 | 2026-12-18 | Merged v2.7 (made on one machine) and v2.8 (made on another); v2.8's D67 renumbered D68. Products are archived as soon as the daily menu templates check finds no active or upcoming template containing them (no 28-day timer, no Not on the menu step): `template_products`, `source_cycles.ended_at`, F1 / F1b steps, §10.5. Archived products are purged after 90 days, or 366 days if they have edits (`customized`, `purge_after`). §15.7 reworked. D69; R-PD-5, R-PD-9, R-UI-11 changed; P12 |
