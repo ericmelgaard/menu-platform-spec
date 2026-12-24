@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | **Proposed — awaiting approval.** No build work starts until this is approved. |
-| **Version** | 2.14 · 2026-12-24 |
+| **Version** | 2.15 · 2026-12-24 |
 | **Owner** | Eric Melgaard |
 | **Scope** | Three connected systems behind Operator Hub menus: the **product database** (what an item is), the **ETL server** (every call to Webtrition and POS sources) and **scheduling + validation** (where and when an item shows on smart labels and signage menu zones). Infrastructure, SQL tables, logic, APIs, security, service levels, UI representation and requirements for all three. |
 | **Source of truth** | This file: `MENU_PLATFORM_DESIGN.md` in the public repo [`ericmelgaard/menu-platform-spec`](https://github.com/ericmelgaard/menu-platform-spec). Rendered at https://ericmelgaard.github.io/menu-platform-spec/ (rebuilt on every push). Any rendered page is a copy of it. Change this file first, add a row to the change log, then rebuild. |
@@ -40,15 +40,17 @@ questions from it directly.
 | How does Webtrition data get in, and which stores are switched on? | §5.8 Webtrition workflows and the site list |
 | How is an item recognized when a new menu replaces an old one? | §6.1 Matching across menus |
 | Which fields does a product have, and who can change them? | §7.6 Product fields, §7.7 Allergens |
-| How do brands (micro concepts) fit in, and how does a label or sign follow one? | §6.2 Brands, §4.10 Following a brand or station |
+| How do brands (micro concepts) fit in, and how does a label or sign take suggestions from one? | §6.2 Brands, §4.10 Suggestions from a brand or station |
 | How do source fields become WAND attributes, and what is an item template? Which source controls the price? | §7.8 Attributes, templates and mapping |
+| How does an item become a WAND item: imported from a store, or made by the brand? Where do translations go? | §7.9 Two ways items are made |
+| How do physical places, menus, positions on a menu and meal stations relate? Where can an item's name or price differ? | §6.4 Places, menus and positions |
 | What does a device or partner receive? | §12.4 Menu response, §12.5 Offline package, §12.6 Errors and limits |
 | How does a specific behavior work? | §11 Logic flows (`F1`–`F15`) |
 | How do people, devices and services authenticate? | §13 Security and access |
 | What must the UI show? | §15 UI representation, requirements `R-UI-*` |
 | What is the testable list of requirements? | §16 Requirements (every one traces to a section) |
 | In what order do we build, and how do we know a phase is done? | §17 Build plan |
-| Why was a choice made? | §18 Decisions (`D1`–`D115`) |
+| Why was a choice made? | §18 Decisions (`D1`–`D128`) |
 | What is still undecided? | §19 Open items and proposed decisions |
 
 **Instructions for AI agents using this document**
@@ -87,7 +89,7 @@ Shared goals:
     system of record for those items. WAND adds site and company enrichment, validates items against
     the day's menu, and places them in the right positions.
   - **Retail menus**: relatively static. The WAND product database is the system of record. Items are
-    seeded at the concept and linked to any number of POS APIs.
+    made at the concept and linked to any number of POS APIs.
 - Keep every store working when a source (Webtrition, a POS) is down.
 - Hold only the data that's needed, for as long as it's needed (§10).
 - Nothing slow in front of the UI. Run as an enterprise service (§10.4).
@@ -414,7 +416,37 @@ Each scheduled item is one day (D66). What people do on a week maps to rows like
 - **Order per day:** `position` and `source_sort` are on each day's item. The frozen order (F10) is
   already per date.
 
-### 4.9 Dayparts: which days an item follows on a page
+### 4.9 Active state: who scheduled the item
+
+**An item is scheduled once, in one system (D126).** Which system decides how its active days work:
+
+| Item | Scheduled in | On a page |
+|---|---|---|
+| Webtrition | Webtrition: someone there already chose its station, daypart and days | It **follows** that schedule |
+| Custom and retail | WAND: placing it on a label, menu or daypart page *is* scheduling it | Nothing to follow. It's active where and when it was placed |
+
+Building a menu in Webtrition and placing an item in WAND are the same act, done in different systems. So a custom
+item never follows a station or daypart, even when it uses the Webtrition template (§7.8): a template gives it
+attributes, not a schedule.
+
+- **A followed item can be placed anywhere.** An All Day item placed on the Breakfast and Lunch pages follows All Day in
+  both places: it's active on the days All Day serves it, and each page shows it at that page's time of day. Its row says
+  "Follows All Day".
+- **It follows its Served at pair,** station and daypart together (§6.4), so changing its station also changes its days.
+- **The same item in several places** shares the followed schedule, not the choices: turning it Off on one label or
+  day leaves the others alone. On and Off always win for that place and day.
+- **A whole menu's days** are set where it's scheduled on a location group (§6.4), not item by item.
+- **An item follows; a label takes suggestions.** What a brand or station *suggests* for a label is a different
+  subject (§4.10).
+
+**The product shows where it's used (D127).** Since placing is scheduling, the product page is where it all comes together:
+
+- **Used on** lists every label, sign and menu that has the item, with its page, days and weeks. Each opens that place.
+- **It can be removed from there:** one place, several, or all, with a confirmation that names them. It's the same edit as
+  removing it on the label. Adding still happens on the label or menu, where there's a page and a position to choose.
+- A Webtrition item also shows its **Served at** from Webtrition. That's view only, because it's changed in Webtrition.
+
+**Dayparts in detail.**
 
 A page has a daypart; a product has the dayparts its source serves it in, each with its own days. A
 scheduled item uses the days of **the daypart it follows** (D70):
@@ -435,15 +467,16 @@ scheduled item uses the days of **the daypart it follows** (D70):
   product's own daypart (the one picked in the pick list's daypart choice when it's one of the
   product's, else one with no page on the target, such as All Day, else its first; D73). Pages already holding it are skipped. Its Off / Auto / On in All pages applies to
   every page it's on.
-- **A daypart isn't a product attribute** (D72). Where a Webtrition product is served comes from its
-  schedule, and it isn't a local value (a product's dayparts can't be changed in WAND). Custom and retail products are offered at every daypart; the dayparts they show at are the
-  pages they're on (shown on the product, not set there).
+- **A Webtrition product's dayparts aren't set in WAND** (D72). Where a Webtrition product is served comes from its
+  schedule, and it isn't a local value (a product's dayparts can't be changed in WAND). Custom products are offered at every
+  daypart and day unless someone narrows that (§15.3); where they show is the pages they're on (listed on the product,
+  which can also remove it from them). Retail products are offered everywhere.
 
-### 4.10 Following a brand or station
+### 4.10 Suggestions from a brand or station
 
-A label or signage zone can **follow** a brand or a station on a daypart page (D104). For now, following only
-**suggests**: a person chooses what each label shows, while reviewing the labels (D106). Nothing goes on a label
-because a rule put it there. It's a suggestion rule in `menu_autofill_rules`, `kind` `brand` or `source`.
+A label can take **suggestions** from a brand or a station on a daypart page (D104). A person chooses what each
+label shows, while reviewing the labels (D106); nothing goes on a label because a rule put it there. A sign can do
+the same, or fill by its menu's position rules where someone set them up (§6.4, D125). It's a suggestion rule in `menu_autofill_rules`, `kind` `brand` or `source`.
 
 **Why not fill automatically.** Take a pizza brand with three labels. Its station serves three pizzas and a side of
 marinara, and all four belong to the brand. The labels should show the pizzas, a different one each, and never
@@ -454,7 +487,7 @@ sites keep sides in a station of their own; others don't.
   (§6.2), then Webtrition's sort order. Stations the brand hides are left out.
 - **Choosing is deliberate.** Opening or reviewing a label never adds anything. The person picks items, and the
   choices are pending changes until saved, like any other edit.
-- **Already on another label.** A suggestion that's on another label following the same brand or station, that day
+- **Already on another label.** A suggestion that's on another label using the same brand or station, that day
   and daypart, says so and moves below the ones that aren't. It can still be picked: two labels for one item is
   sometimes right.
 - **Not wanted.** Dismissing a suggestion (the marinara) keeps it off that label's suggestions (`hidden`, §4.3).
@@ -463,7 +496,7 @@ sites keep sides in a station of their own; others don't.
 - **When the menu changes,** new items appear as suggestions and the label is marked as having some to review. The
   label doesn't change until a person chooses.
 - **Nothing served** is normal for a brand that comes and goes: no suggestions, and no warning.
-- **Stations need no brand.** Following a station works for sites that have no brands at all.
+- **Stations need no brand.** Suggestions from a station work for sites that have no brands at all.
 
 Suggestions are worked out when the page is opened, not stored. Filling labels automatically is still being thought
 through (P13). The choices people make here will show which rules would have been right.
@@ -732,7 +765,11 @@ apart from Supabase-only features (Cron, Queues, Realtime), so only those parts 
 | **Validation cache** | Dated Webtrition menu items, held by the ETL per day (§5, §10) |
 | **Validation response** | What the ETL returns for a store and dates: that day's menu items and their freshness. For Webtrition it is what the scheduler works from (§4) |
 | **Scheduled item** | A product (Webtrition: its variant) on a target's daypart page for **one day** (`scheduled_items`); Every day is seven. Called a *placement* before v2.7 |
-| **Served at** | How the UI shows variants: a product's stations and dayparts, each named "Station · Daypart" (§15.6) |
+| **Location group** | A physical place in a store and the devices in it: grill station, drive-thru. Called a placement or cluster in WAND today; people see "Serving area" (§6.4) |
+| **Menu** | A set of items shown together with one look, such as Burgers or Drinks (§6.4) |
+| **Position** | A spot on a menu, such as Sides (§6.4) |
+| **Meal station** | Webtrition's grouping of items: a category that can infer the brand, menu and position (§6.4) |
+| **Served at** | How the UI shows variants: meal station + daypart, or location group + daypart for retail (§6.4, §15.6) |
 | **Variant day link** | A variant matched to one date's menu item, with a link state (§4.3); shared by every scheduled item with that variant that day (`variant_day_links`) |
 | **Staging catalog** | What a POS sends that no one has mapped yet |
 | **Lab store** | A store a concept uses to set up and map POS catalogs |
@@ -835,7 +872,7 @@ create table store_place_brands (            -- which brand a station shows as, 
 );
 ```
 
-Where brands show: the logo and name on Served at, a brand filter on products, following (§4.10), and `brand` on
+Where brands show: the logo and name on Served at, a brand filter on products, suggestions (§4.10), and `brand` on
 each item in the menu response (§12.4).
 
 ### 6.3 Inheritance: one rule everywhere
@@ -856,6 +893,113 @@ company edits it. So that a correction isn't missed:
 - The person editing sees who won't get the change ("12 stores have their own name") and can open that list.
 - **Replace local values** is a separate, deliberate choice, with a confirmation that says how many stores change. It
   needs edit rights at the level being edited, and is kept in the edit history so a store can see what it had.
+
+### 6.4 Places, menus and positions
+
+Four things that are easy to mix up, because a source often packs several into one name (D120):
+
+| | What it is | Burger example (Webtrition) | Snack shop example (retail) |
+|---|---|---|---|
+| **Location group** | A physical place in the store, with the labels and screens in it | The grill station | Drive-thru, dining room |
+| **Menu** | A set of items shown together with one look. It can carry a brand (§6.2) | Burgers on some days, Panini on others | Snacks, Treats, Drinks |
+| **Position** | A spot on a menu | Daily specials, Sides | À la carte, Sides, Fountain drinks, Bottled drinks |
+| **Category** | How the source groups items. For Webtrition, the **meal station** | "burgers - daily special", "burgers - sides" | The concept's own categories |
+
+**Location groups (D121)** are called placements or clusters in WAND today; in code and in this document they're
+`location_groups`, and people see **Serving area** (D123). They organize devices: look and feel, content, and hours
+of operation. A drive-thru can run other menus, at other hours, than the dining room. They can nest.
+
+**A location group shows one or more menus, on the days and dayparts each is scheduled** (`location_group_menus`). The
+grill station serves burgers on Monday and panini on Tuesday; the place and its screens don't change, the menu does.
+
+**A meal station is a category, not a place (D124).** Its name usually says up to three things: "burgers - sides" is the
+Burgers brand, the Burgers menu and the Sides position.
+
+- Studio's station rules (§6.2) already read it this way: the rule finds the brand, and its `label` and `position` say
+  where on the menu it goes. The same rule now also names the menu and position.
+- "burgers - sides" and "burgers - daily special" look the same, because they share a brand. They sit in different
+  positions, and can be served on different days.
+- **Inferred, never required.** At one real store only 36 of 69 stations are named this way, covering a third of the
+  items. A station like "salad" infers nothing until someone sets its menu and position, and its items still work.
+
+**What decides an item's position,** first that matches: a person placed it there; its type or sub-category, when the
+menu has a rule for it ("bottled" goes to Bottled drinks); its category or meal station.
+
+**Categories and rules are never required (D125).** Some users put every item in one bucket, with no categories or station
+names to go by. They're fully supported, and work directly:
+
+| Menu | What happens |
+|---|---|
+| Has positions and rules | On a sign, matching items fill their positions. A person places the rest, and can move any of them |
+| Has positions, no rules | A person places each item where it belongs, on the sign or label |
+| Has no positions | One list, all items mixed together, in the order a person or the source gives |
+
+- **No rules means no helper logic:** no suggestions, no guesses from item names, and no warnings about items without a
+  category or position. The full item list with search is the tool.
+- **Where rules exist but don't match an item,** it's listed as not positioned so a person can place it. It isn't put in
+  a position by guesswork.
+- **Placing an item by hand sticks.** A rule added later doesn't move it.
+- **Labels are always filled by a person (D106),** with or without rules.
+- A bucket can be organized later, a menu at a time. Nothing has to be redone.
+
+**Where an item's values can differ: Served at (D122).** Served at is one pair, and the only place inside a store where an
+item can have another name or price:
+
+| Item | Served at |
+|---|---|
+| Webtrition | Meal station + daypart, always (§6.1) |
+| Retail and custom | Location group + daypart, only where something differs. "All day" is a daypart |
+
+- An item can have another name at the drive-thru than in the dining room, and inherits everything else.
+- **Nothing goes deeper:** no values per device, menu or position. A change for one day on one label (§4.3) stays one day.
+- A concept can set the drive-thru name for every store. If it locked the attribute (§7.9), only the concept can, here too.
+- A label or sign belongs to a location group, so it shows that place's values without anyone choosing them.
+
+**Long and short text are different attributes, not different values.** A sign has room for a full description and a label
+doesn't. So an item has a description and a **label description**, as it already has a name and a label name (§7.6), and
+the visual design uses the one that fits.
+
+```sql
+create table location_groups (               -- a physical place in a store; shown as "Serving area"
+  id          uuid primary key,
+  store_id    uuid not null references stores,
+  parent_id   uuid references location_groups,
+  name        text not null,
+  place_id    int references menu_places,    -- the concept's shared name for it (Drive-thru), when there is one
+  hours       jsonb                          -- null = the store's hours
+);
+
+create table menus (                         -- Burgers, Drinks
+  id           uuid primary key,
+  owner_level  text not null check (owner_level in ('concept','company','store')),
+  owner_id     uuid not null,
+  name         text not null,
+  brand_id     uuid                          -- Studio's brands.id; null = no brand
+);
+
+create table menu_positions (                -- Sides, Daily specials
+  id       uuid primary key,
+  menu_id  uuid not null references menus on delete cascade,
+  name     text not null,
+  sort     int
+);
+
+create table menu_position_rules (           -- what goes in a position
+  position_id  uuid not null references menu_positions on delete cascade,
+  match_kind   text not null check (match_kind in ('item','type','category','station')),
+  match_value  text not null,                -- product id, type or sub-category, category id, station place id
+  primary key (position_id, match_kind, match_value)
+);
+
+create table location_group_menus (          -- which menus a place shows, and when
+  id                 uuid primary key,
+  location_group_id  uuid not null references location_groups on delete cascade,
+  menu_id            uuid not null references menus,
+  days_of_week       smallint not null default 127,  -- bit 0 = Sunday
+  daypart_id         uuid references dayparts,       -- null = all day
+  start_date         date, end_date date
+);
+```
 
 ## 7. Data model: product database
 
@@ -902,6 +1046,8 @@ create table products (
   owner_id     uuid not null,               -- concept for retail, company for webtrition / custom
   mrn          text, portion text,          -- webtrition only; portion '' when none
   template_id  uuid references item_templates,  -- which attributes the item has (§7.8)
+  offered_dayparts  uuid[],                 -- custom only; null = all (§15.3)
+  offered_days      smallint not null default 127,  -- custom only; bit 0 = Sunday (§15.3)
   size_label   text,                        -- portion or POS size modifier (Cup, Bowl, Large)
   family_key   text,                        -- groups sizes: MRN, or POS parent item id; display only
   name_key     text not null,               -- normalized name, for the name check
@@ -940,26 +1086,28 @@ create table product_source_values (         -- harvested by the ETL, already ma
   harvested_at  timestamptz not null
 );
 
-create table menu_places (                   -- a station or daypart, known by its name (§6.1)
+create table menu_places (                   -- a named station, location group or daypart (§6.1, §6.4)
   id          int primary key generated always as identity,
-  company_id  uuid not null,
-  kind        text not null check (kind in ('station','meal_period')),
+  owner_level text not null check (owner_level in ('concept','company')),  -- concept for retail
+  owner_id    uuid not null,
+  kind        text not null check (kind in ('station','location_group','meal_period')),
   name        text not null                  -- the name shown; follows a rename (§6.1)
 );
 
 create table menu_place_names (              -- every name that means this place
-  company_id  uuid not null,
+  owner_id    uuid not null,                 -- the place's owner
   kind        text not null,
   name_key    text not null,                 -- normalized: no capitals, punctuation or extra spaces
   place_id    int  not null references menu_places,
   linked_by   text not null,                 -- 'etl', or the user who linked a renamed station
-  primary key (company_id, kind, name_key)
+  primary key (owner_id, kind, name_key)
 );
 
-create table product_variants (              -- a product (MRN + portion) at one station in one daypart (§6)
+create table product_variants (              -- Served at: a product at one station or location group in one daypart (§6.4)
   id              uuid primary key,
   product_id      uuid not null references products on delete cascade,
-  station_id      int  not null references menu_places,  -- matched by name (§6.1), not Webtrition's ID
+  station_id      int  not null references menu_places,  -- matched by name (§6.1), not Webtrition's ID;
+                                            -- a location group for retail (§6.4)
   meal_period_id  int  not null references menu_places,  -- the daypart, matched by name; always with station
   source_values   jsonb not null default '{}',  -- last seen menu item values: name, price
   detail          jsonb,                    -- nutrition / allergens only when they differ from the product's
@@ -976,6 +1124,7 @@ create table product_values (                -- local overrides per level, on th
   level       text not null check (level in ('concept','company','store')),
   level_id    uuid not null,
   values      jsonb not null,               -- any attribute, incl. translations {"fr-CA": {...}}
+  origins     jsonb not null default '{}',  -- translations: source text, and the store one came up from (§7.9)
   updated_by  uuid
 );
 create unique index on product_values (product_id, coalesce(variant_id, '00000000-0000-0000-0000-000000000000'), level, level_id);
@@ -1028,10 +1177,9 @@ create table store_sources (
   source_system  int,
   active         boolean not null default false,
   priority       int not null,              -- link priority at this store; lower it to demote a POS
-  create_mode    text not null check (create_mode in ('auto','seed','none')),
+  create_mode    text not null check (create_mode in ('auto','none')),
                  -- auto: Webtrition, a projection per new item
-                 -- seed: the concept's first POS at its lab store, one-time import
-                 -- none: map only
+                 -- none: link only; the concept makes its own items (§7.9)
   refresh        text not null,             -- 'cycle' (Webtrition) | interval, e.g. '5 minutes'
   config         jsonb not null default '{}',  -- credentials reference, ids
   primary key (store_id, source_system)
@@ -1057,13 +1205,6 @@ create table concept_item_maps (             -- POS item → projection, once pe
   mapped_by             uuid,
   mapped_at             timestamptz not null,
   primary key (concept_id, source_system, external_id)
-);
-
-create table concept_source_rules (          -- optional automatic import per POS
-  concept_id     uuid references concepts,
-  source_system  int,
-  auto_import    boolean not null default false,
-  primary key (concept_id, source_system)
 );
 ```
 
@@ -1098,16 +1239,18 @@ Taken from what the playground's screens use and what Webtrition sends (D92).
 
 | Belongs to | Fields |
 |---|---|
-| **Product** (recipe + portion) | WAND ID, MRN, portion, name, label name, description, ingredients, allergens (§7.7), calories, nutrition, dietary icons, price, barcode (GTIN), gram weight, combo contents, status, which fields have local edits |
+| **Product** (recipe + portion) | WAND ID, MRN, portion, name, label name, description, label description, ingredients, allergens (§7.7), calories, nutrition, dietary icons, price, barcode (GTIN), gram weight, combo contents, status, which fields have local edits |
 | **Variant** ("Served at") | Station, daypart, dates offered per menu; name, price or portion when they differ from the product's |
 | **One day** | Date, Webtrition menu item ID, menu, sort order, name and price as sent that day |
 | **Store** | Unit and location numbers, allergen list and approval (§7.7) |
 
 - **Label name** is separate from the product name: lists and search use the name, labels show the label name
   when it's set.
+- **Label description** is the short one for labels; signs use the full description (§6.4). When it's empty, the design
+  decides whether to fit the full one or leave it out.
 - A missing price is "no price", not 0.00.
 - **Locked on Webtrition products (D96):** allergens, nutrition, calories and ingredients can't be
-  edited, because they're safety and nutrition facts. Name, label name, description, price and icons can.
+  edited, because they're safety and nutrition facts. Name, label name, description, label description, price and icons can.
 - **Not in Webtrition's menu data:** product photos and translations. There's room for both; neither is built yet (D99).
 
 ### 7.7 Allergens
@@ -1236,6 +1379,7 @@ create table item_template_attributes (
   removed      boolean not null default false,  -- the concept took this attribute out
   required     boolean not null default false,
   sort         int,
+  editable_below  boolean not null default true,  -- false = locked below the concept (§7.9)
   format       jsonb,                        -- {"unitLabel":"Cal","unitPosition":"after","decimals":0}
   updated_by   uuid, updated_at timestamptz not null,
   unique nulls not distinct (template_id, attribute, concept_id)
@@ -1259,6 +1403,51 @@ create table product_attribute_sources (     -- rare: this item takes this attri
   primary key (product_id, attribute, level, level_id)
 );
 ```
+
+### 7.9 Two ways items are made
+
+Both end in the same thing, a projection (§7.8). They differ in who makes it and what may change below (D116).
+
+| | **Imported up** (Webtrition) | **Brand down** (retail) |
+|---|---|---|
+| Who makes the item | The import, from what each store serves | The concept, by hand |
+| What's imported | Nearly everything | Nothing. Catalog items from a lab or other store are only *linked* to it |
+| Owned by | The company: one item for all its stores | The concept: one item everywhere |
+| Name and description | From Webtrition; company or store can change them | From the concept; the same everywhere |
+| Price | From Webtrition, or the store | From each store's own linked catalog item |
+| Translations | Made once, shared through the company (below) | Made once, at the concept |
+
+**Imported up: translations are made once (D117).** Many stores of a company serve the same item, and nobody should
+translate it twice.
+
+1. A store translates an item, and the company has no translation for it in that language.
+2. The translation is also saved **at the company**, marked with the store it came from. Every other store inherits it.
+3. The store that made it has it **locally applied**. If the company edits the translation, the other stores get the edit
+   and that store keeps its own, until it reverts (§6.3).
+
+- **The company's copy follows its store until the company edits it (D119).** If that store corrects a typo, the correction
+  reaches every store that inherits it. Once someone edits it at the company, it's the company's own and no longer
+  follows. If the store reverts or removes its translation, the company's copy stays, so other stores don't lose it.
+- If the company already has a translation, a store's own is local to that store and goes no further.
+- If several stores already have different ones, the oldest becomes the company's and the others stay local.
+- It works per attribute and language: a translated name can come from one store and the description from another.
+- Only translations move up. A store's own name, price or icon says something about that store, so it stays there.
+- The source text is saved with each translation. If the name it translates has since changed, or a store
+  shows a different name, the translation is flagged to check.
+
+**Brand down: the concept keeps control (D118).** There is one version of a brand's item, called the same thing
+everywhere, but its price is different at each location.
+
+- The concept makes the item, then links it to the matching catalog item from a lab store or any store. POS ids are the
+  same across a concept, so one link normally covers every store; a store whose id differs gets its own link.
+- **Linking brings in only what the concept lets it,** set in its source map lines (§7.8). By default that's price and out of stock, read from each store's
+  own POS. A name in the POS never changes the brand's name.
+- **Attributes are locked below the concept** unless it opens them (`editable_below`). A locked attribute can't be locally
+  applied, so there's nothing to revert. This is the one limit on §6.3.
+- A catalog item nobody linked stays in the staging catalog and never becomes an item by itself.
+- A store with no price for the item shows none, and it's flagged. It never borrows another store's price.
+
+One store can have both kinds, side by side on the same labels and signs.
 
 ## 8. Data model: ETL
 
@@ -1428,6 +1617,7 @@ create table menu_targets (
   external_id  text not null,               -- AIMS label id / signage zone id
   name         text,
   menu_source  text check (menu_source in ('webtrition','retail')),  -- null = the store's
+  location_group_id  uuid references location_groups,  -- the place it stands in (§6.4)
   config       jsonb not null default '{}', -- pages per daypart; zones report capacity + overflow rules
   attribute_profile  text references attribute_profiles,
   delivery     text not null default 'online' check (delivery in ('online','offline')),
@@ -1458,7 +1648,7 @@ create table menu_autofill_rules (
   kind            text not null check (kind in ('source','brand','category')),
   station_id      int, meal_period_id int,  -- 'source': places (§6.1) from the Webtrition week; sets the variant
   brand_id        uuid,                     -- 'brand': every station of that brand at the store (§4.10)
-  category_id     uuid,                     -- 'category': retail menus, signage zones
+  category_id     uuid,                     -- 'category': optional, never required (§6.4)
   max_items       int,                      -- or the zone's reported capacity
   sort            int
 );
@@ -1471,11 +1661,12 @@ create table scheduled_items (               -- one per day (§4.8, D66); Every 
                                              -- Week has weekdays only)
   daypart_id              uuid not null references dayparts,
   product_id              uuid not null,     -- always a projection (MRN + portion for Webtrition)
-  variant_id              uuid,              -- Webtrition: required; with the date it finds the link
+  variant_id              uuid,              -- Webtrition: required; with the date it finds the link. Retail and
+                                             -- custom: optional, sets which Served at values show
   variant_choice          text check (variant_choice in ('user','inferred','review')),
                                              -- user: picked; inferred: chosen by logic (§11 F8);
                                              -- review: more than one station fits, needs a look
-  follows_meal_period_id  int,
+  follows_meal_period_id  int,               -- §4.9: another daypart than the page's
   state                   text not null default 'auto' check (state in ('auto','on','hidden')),
                                              -- auto: shows when its variant is linked that date;
                                              -- on: shows anyway (flagged when missing);
@@ -1806,20 +1997,18 @@ Runs when a site is switched on (§5.8), and again whenever a new menu template 
    attributes (D65). The attribute map says which modifier groups are sizes.
 3. Diff against `source_catalog_items`: new, changed, gone.
 4. **New:** if `concept_item_maps` has it, link the store's projection right away. Otherwise it stays
-   in the **staging catalog**. A projection is created only under an automatic import: the concept
-   seed (`create_mode = 'seed'`) or `concept_source_rules.auto_import`.
+   in the **staging catalog**. A POS pull never creates a projection (§7.9).
 5. **Changed:** update `product_source_values` for linked items (price, out_of_stock…).
 6. **Gone:** set `gone_at`. The projection and its link stay. Retail projections never go off the
    menu or get archived because a POS dropped them; they're archived after 90 days unused (§10.5).
-7. Rebuild affected `location_products` and emit `product.changed`. A projection made from a size
-   gets `family_key` = the parent item id.
+7. Rebuild affected `location_products` and emit `product.changed`. A projection linked to a
+   size gets `family_key` = the parent item id.
 
-### F4 · Seed a concept and add a POS (retail)
+### F4 · Set up a concept and add a POS (retail)
 
-1. **First POS for a concept:** add the POS to the concept's lab store with `create_mode = 'seed'`.
-   Pull its catalog and create concept projections from it once. This step is optional; projections
-   can also be created by hand.
-2. **Every later POS:** add it to the lab store (or a location) with `create_mode = 'none'`. Pull the
+1. **Make the items:** the concept creates its projections by hand. It can start one from a catalog item, which fills in
+   the form to edit and save; nothing is imported in bulk (§7.9).
+2. **Add a POS:** add it to the lab store (or a location) with `create_mode = 'none'`. Pull the
    catalog.
 3. A brand manager maps catalog items to existing projections in `concept_item_maps` (name matches
    suggested, a person confirms). POS ids are global across the concept, so one map covers every store.
@@ -1851,7 +2040,8 @@ Runs when a site is switched on (§5.8), and again whenever a new menu template 
 ### F6 · Resolve one target, day and daypart
 
 1. **Candidates:** that day's scheduled items for the daypart (§4.7 picks the week); for retail, category
-   products too. Brand and station rules only suggest, so they add nothing here (§4.10). Match category
+   products too. Brand and station rules only suggest, so they add nothing here (§4.10). On a sign, items
+   matched by its menu's position rules are added (§6.4). Match category
    products to scheduled items by product. Drop scheduled items with `state = 'hidden'`.
 2. **Day check:** only that day's scheduled items are read. An `auto` item shows if its variant's link
    for the date is `linked` (it follows the source); an `on` item shows anyway, flagged when `missing`.
@@ -1863,7 +2053,8 @@ Runs when a site is switched on (§5.8), and again whenever a new menu template 
 4. **Values** per attribute, first that has one wins:
    1. the scheduled item's `overrides` (this day);
    2. local overrides: store → company → concept (`product_values`); at each level the variant's
-      override beats the product's;
+      override beats the product's. The variant is the scheduled item's or, for retail and custom items
+      without one, the item's variant at the target's location group and daypart, or "All day";
    3. if the item names a source for this attribute (`product_attribute_sources`, nearest level), that source's value
       or nothing; steps 4 and 5 are skipped for it (§7.8);
    4. the variant's source values (the day's menu item, or last seen: name, price);
@@ -2025,7 +2216,6 @@ policy's limits). Changed values flow through F9.
 | `GET /stores/{id}/catalog?source&unmapped` | UI | Staging catalog at a location (often the lab store) |
 | `POST /concepts/{id}/maps` | Brand manager; a location when allowed | Map POS items to concept projections; covers every store on that POS |
 | `POST /concepts/{id}/products/from-catalog` | Brand manager; a location when allowed | Make a brand item from a staging catalog item |
-| `POST /concepts/{id}/seed {store, source}` | Brand manager | One-time: concept projections from the lab store's POS catalog |
 | `PATCH /stores/{id}/sources/{source}` | UI | Make a POS active, change its priority |
 | event `product.changed` | → Scheduling | `{product_id, store_ids, attributes, level}` |
 
@@ -2212,7 +2402,7 @@ unpredictable ends the pattern.
 
 | Role | Scope | Can |
 |---|---|---|
-| Brand manager | Concept (or above) | Edit retail products, map POS items, seed, set concept settings; edit or add item templates (§7.8); edit at concept level |
+| Brand manager | Concept (or above) | Create and edit retail products, map POS items, set concept settings; edit or add item templates (§7.8); edit at concept level |
 | Company admin | Company | Edit Webtrition and custom products at company level, translations, store settings |
 | Store manager | Store | Schedules, Default Week, store-level overrides; brand edits / brand items only when the concept allows |
 | Viewer | Store or company | Read only |
@@ -2341,6 +2531,26 @@ proposed; final wording and components follow the Operator Hub UI style guide (`
 - A single serving location (station + daypart) is chosen for the person, never asked (D71).
 - Every day shows each item once with its seven days, and Mixed where the days differ.
 
+**Custom items in the pick list (D128).** The list is filtered by day and daypart from the page someone is on. Webtrition items
+get those from their source; a custom item has its own, set on the item:
+
+| On a custom item | Starts as | Can be changed |
+|---|---|---|
+| **Dayparts** | All | Yes; at least one |
+| **Days** | All seven | Yes; at least one |
+
+- **So a new custom item is always listed** until someone narrows it. Someone who never touches these settings sees every item,
+  everywhere.
+- **They say where an item is offered, not where it's scheduled.** Placing it is still its schedule (§4.9). When it's added,
+  they're the starting point: added in Every day it's on for its days, and All pages adds it to the pages of its dayparts.
+  Changing them later doesn't change labels it's already on.
+- **They never block.** On another day the item is under Not available, where "Add anyway" works; in another daypart,
+  search says where it is ("1 more in Lunch").
+- **Station always starts on All.** It's only ever narrowed by the person, never by how they got to the list. Picking a
+  station hides custom items, which have none; clearing it brings them back.
+- **Filters appear only when the items have them.** Without Webtrition there's no station filter, and custom items are
+  listed with everything else.
+
 ### 15.4 Freshness and sources
 
 - A "Refresh now" action that respects the source policy and shows `limited` when refused.
@@ -2423,7 +2633,7 @@ required for the phase named in §17.
 | R-ETL-5 | Source outages keep the last data, marked `stale` | Block the source; menus still return, flagged | §5.3, D26 |
 | R-ETL-6 | Change detection by hash; only changes trigger re-resolving | An unchanged pull writes only `fetched_at` | §5.4 |
 | R-ETL-7 | Every new Webtrition MRN + portion becomes a company projection; every new station + daypart for it becomes a variant | A new portion appears in `location_products` as its own product, and a new station for it as a variant, after the pull that saw it | D9, D60, D64 |
-| R-ETL-8 | POS items wait in the staging catalog unless mapped or auto-imported | A new unmapped POS item creates no product | F3, D20 |
+| R-ETL-8 | POS items wait in the staging catalog until mapped | A new unmapped POS item creates no product | F3, D20 |
 | R-ETL-9 | Allergen menus included on every menu item and menu list call (`allergenMenus: "All"`) | Retail Allergen menus return items | §5.1, F1 |
 | R-ETL-10 | POS items with size modifiers become one catalog entry and projection per size, grouped by `family_key` | A fountain drink with S/M/L gives three catalog entries and, once mapped, three projections | F3, D65 |
 | R-ETL-11 | Webtrition jobs run only for stores switched on in the site list, checked by the ETL | A job for a store that is off is refused; switching on a second site returns `409` during the build stage | §5.8, D80 |
@@ -2457,6 +2667,15 @@ required for the phase named in §17.
 | R-PD-20 | A concept's template edit affects only that concept, and WAND's other changes still reach it | Two concepts use one WAND template; one removes an attribute: the other keeps it. WAND adds an attribute: both get it. A store-level user can't edit templates | §7.8, D112 |
 | R-PD-21 | Every inherited setting can be locally applied and reverted | For a product value, brand, station rule, source map line, template attribute and item source: apply locally, change the level above, revert: the new value from above shows | §6.3, D113 |
 | R-PD-22 | Adding an attribute to a template changes nothing on screen until a design uses it | Add one to a WAND template: labels and their hashes stay the same | §7.8, D114 |
+| R-PD-23 | A translation made at one store is inherited by the company's other stores | Translate at store A: store B shows it. Edit it at the company: B changes, A keeps its own. Revert at A: A shows the company's. A second translation at B stays at B. Before the company edits it, a correction at A reaches B; after, it doesn't | §7.9, D117, D119 |
+| R-PD-24 | A locked attribute can't be changed below the concept | Rename a brand's item at a store: refused, in the UI and the API. Its price differs between two stores | §7.9, D118 |
+| R-PD-25 | A POS pull never creates a retail item | Pull a catalog with new items: they appear in the staging catalog only | §7.9, F3, D118 |
+| R-PD-26 | A retail item can have its own values at a location group | Give an item another name at Drive-thru + All day: a sign there shows it, the dining room sign shows the item's own name | §6.4, D122 |
+| R-PD-27 | Values can't be set on a device, menu or position | Only the item and its Served at pairs accept a value; moving a Webtrition label to another location group doesn't change its items' names or prices | §6.4, D122 |
+| R-PD-28 | A meal station's rule gives an item its brand, menu and position; one without a rule still works | "burgers - sides" lands in Sides on the Burgers menu with the brand's look; an item from "salad" is listed as not positioned and can still be scheduled | §6.4, D124 |
+| R-PD-29 | A store with no categories or rules can build every menu by hand | Items with no category: place them on a sign with positions and on one without; both show what was placed, in order, with no suggestions or warnings. Add a rule later: placed items stay put | §6.4, D125 |
+| R-SCH-17 | A location group shows the menus scheduled for that day and daypart | Burgers Monday, Panini Tuesday at one location group: its screens change menu, and the drive-thru's hours don't affect the dining room | §6.4, D121 |
+| R-SCH-18 | A Webtrition item follows the same schedule wherever it's placed; a custom item follows nothing | An All Day item on Breakfast and Lunch pages shows on both on All Day's days; off on one leaves the other. A custom item has only On and Off | §4.9, D126 |
 | R-PD-6 | Name check before creating by hand | A duplicate custom name is refused | §7.2 |
 | R-PD-7 | On-demand refresh of one projection | "Update" pulls the recipe and changes values | F9b, D31 |
 | R-PD-8 | Variants inherit product values and can override them per level | A Grill + Lunch name override doesn't change Deli + Lunch; a product edit changes both where not overridden | §6, F6, D61 |
@@ -2478,8 +2697,8 @@ required for the phase named in §17.
 | R-SCH-13 | No duplicate variant (or custom / retail product) on a daypart page; a chosen portion can settle the station | Adding the same item twice returns `409`; cup and bowl can both be placed | F8, D63 |
 | R-SCH-12 | Every Webtrition scheduled item has a variant; logic infers it when it can; otherwise a person picks the station | Adding on a lunch page with one Grill variant needs no choice; a product suggested from two stations asks which one | F8, D62 |
 | R-SCH-14 | One scheduled item per day: adding on a day creates only that day; Every day creates seven; turning a day off deletes it (suggested: `hidden`) | Add on Tuesday stores one row; Every day stores seven; turning Wednesday off deletes Wednesday's row | §4.8, F8, D66 |
-| R-SCH-15 | A page following a brand or station suggests what it serves that day, and shows only what a person chose | Three labels follow one brand that serves three pizzas and a side: each starts with no items and four suggestions; a pizza chosen on one label is marked as used on the others; a dismissed side stays off | §4.10, D106 |
-| R-SCH-16 | A menu change never changes a label that follows a brand or station until a person chooses | Add an item to the followed station: it appears as a suggestion, and the label's content and hash stay the same | §4.10, D106 |
+| R-SCH-15 | A page using a brand or station suggests what it serves that day, and shows only what a person chose | Three labels use one brand that serves three pizzas and a side: each starts with no items and four suggestions; a pizza chosen on one label is marked as used on the others; a dismissed side stays off | §4.10, D106 |
+| R-SCH-16 | A menu change never changes a label that uses a brand or station until a person chooses | Add an item to that station: it appears as a suggestion, and the label's content and hash stay the same | §4.10, D106 |
 | R-SCH-10 | Past days are read from what was shown | Rename a product; last Tuesday still shows the old name | D40 |
 
 ### 16.6 APIs and devices (`R-API`)
@@ -2521,7 +2740,9 @@ required for the phase named in §17.
 | R-UI-6 | Past weeks are read only and shown as sent | Editing controls are absent on past days | §15.1 |
 | R-UI-7 | Retail mapping and device status screens per §15.5 | Matches §15.5 | §15.5 |
 | R-UI-11 | Template-ended notice, Archived view with Has edits and delete dates, Archive now per §15.7 | Matches §15.7 | §15.7, D68 |
-| R-UI-12 | Following and All pages per §4.9 and §15.3 | A Lunch-only product added in All pages to a label with Breakfast, Lunch, Dinner pages is on all three, tagged "Follows Lunch" on Breakfast and Dinner, showing on Lunch's days; a product with one station there is added without a question; a custom product goes on every page | §4.9, §15.3, D70–D72 |
+| R-UI-12 | Following and All pages per §4.9 and §15.3 | A Lunch-only product added in All pages to a label with Breakfast, Lunch, Dinner pages is on all three, tagged "Follows Lunch" on Breakfast and Dinner, showing on Lunch's days; a product with one station there is added without a question; a custom product goes on every page of its dayparts (all by default) | §4.9, §15.3, D70–D72 |
+| R-UI-13 | The product lists where it's used and can remove it | An item on three labels: the product lists all three with pages and days; removing two leaves the third, and both labels update | §4.9, D127 |
+| R-UI-14 | Custom items work with the pick list's filters | A new custom item is listed on every daypart and day; set to Lunch, Mon–Fri it's listed there only, search finds it from Breakfast, and Add anyway works on Saturday. The list opens with station on All; picking one hides it, clearing brings it back. Changing its days leaves labels it's on alone | §15.3, D128 |
 
 ## 17. Build plan
 
@@ -2535,7 +2756,7 @@ Each phase is reviewed before the next starts.
 | **3. Product DB API** (R-PD-1–3, R-PD-5–7) | RPC functions for §12.1 (search, upsert-from-source, overrides, links); `product.changed` via `pg_notify` | Search returns available and unavailable items; an override shows up in `location_products` |
 | **4. Scheduling core** (R-SCH-*, R-API-1–4, R-API-7, R-INF-5–7) | Targets, Default Week, weeks, scheduled items, `variant_day_links`, `shown_menus`; F5–F7, F10, F12, F13; `resolved_menus`, change feed, `GET /menus` with ETag; retention job (§10) | Existing demo schedules migrated and resolving the same as today's UI; a future-week scheduled item goes `planned` → `linked`; a source change during the day shows in the change feed |
 | **5. UI switch-over** (R-UI-1–6) | UI reads and writes through scheduling and product functions; week resolution moved out of `src/lib/weekSchedule.ts` / `deviceWeekProjection.ts` | Smart Labels and Products work on the new tables; old tables dropped |
-| **6. Retail** (R-ETL-8, R-ETL-10, R-PD-4, R-UI-7) | `store_sources`, staging catalog, concept maps, seed (F3, F4), category autofill | A test POS catalog seeded at a lab store and mapped; a retail target fills by category |
+| **6. Retail** (R-ETL-8, R-ETL-10, R-PD-4, R-UI-7) | `store_sources`, staging catalog, concept maps, items made at the concept (F3, F4), category autofill | Items made at a test concept and linked to a lab store's POS catalog; a retail sign is filled by hand, and another by category |
 | **7. Signage zones and offline** (R-API-5, R-API-6) | `menu_targets.kind = 'zone'` with reported capacity and overflow; offline packages (F14) and device reports (F15) | A zone resolves a category menu; an offline device applies its package for a week without connection |
 | **8. Production hardening** (R-SEC-*, R-NFR-1, R-OBS-1, R-API-8, R-INF-8, R-INF-9, R-DB-6, R-DB-8) | Authentication, row-level security, rate limits, monitoring and alerts, load test at §10.4 sizing | §14.1 targets met; alerts fire in tests |
 
@@ -2556,7 +2777,7 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D4 | ~~Values inherit down; a higher-level edit wins and clears lower levels; stores have no say~~ Superseded by D115 | 11-24 |
 | D5 | Brand managers edit at the concept or above; the company edits Webtrition and custom products | 11-24 |
 | D6 | Signage zones report their own capacity and overflow rules | 11-24 |
-| D7 | Retail targets fill by category or by hand; signage zones need category fill | 11-24 |
+| D7 | ~~Retail targets fill by category or by hand; signage zones need category fill~~ Superseded by D125 | 11-24 |
 | D8 | Scheduling + validation is separate from the product database; the ETL makes all source calls | 11-24 |
 | D9 | Every item is a projection; the ETL creates one for every new Webtrition item | 11-25 |
 | D10 | Each store has an always-available location product set; stores are seeded with one menu cycle | 11-25 |
@@ -2567,9 +2788,9 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D15 | Default Week edits process immediately; editing a week that only follows the Default Week gives it its own schedule | 11-25 |
 | D16 | Webtrition projections go inactive after two cycles unseen; retail projections don't. (Superseded by D68) | 11-25 |
 | D17 | Retail projections come first, then links; a new POS is a mapping exercise, not an import | 11-25 |
-| D18 | Retail projections are seeded at the concept; a one-time import from the concept's first POS is optional | 11-25 |
+| D18 | ~~Retail projections are seeded at the concept; a one-time import from the concept's first POS is optional~~ Superseded by D118 | 11-25 |
 | D19 | POS mapping is done once at the concept, usually from a lab store; locations may make brand edits or brand items when allowed | 11-25 |
-| D20 | Unmapped POS items stay in a staging catalog unless an automatic import applies | 11-25 |
+| D20 | Unmapped POS items stay in a staging catalog (the automatic import exception is gone, D118) | 11-25 |
 | D21 | POS item ids are global across a concept | 11-25 |
 | D22 | Webtrition and custom projections are owned by the company (translations for all locations); retail by the concept | 11-25 |
 | D23 | Webtrition is the system of record for its items; WAND does site and company enrichment, validation and scheduling | 11-25 |
@@ -2623,7 +2844,7 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D69 | Whether a Webtrition product is on the menu at a store is decided by the store's menu templates (menu list check, F1b) and what each template contains (`template_products`), not by days unseen. A product in no active or upcoming template is archived at once; there's no Not on the menu step. Replaces the 28-day rule in v2.8 | 12-18 |
 | D70 | A scheduled item follows a daypart's days: the page's when it serves the product, else the product's own (stored in `follows_meal_period_id`, or worked out when read for items without one). All pages adds to every page, as Every day adds to every day | 12-23 |
 | D71 | A single serving location is never asked: one station in the daypart (the page's or the followed one) is chosen (`inferred`), from any daypart. Replaces "nothing is assumed" for items from another daypart (F8 rule 2) | 12-23 |
-| D72 | A daypart isn't a product attribute. Webtrition products' dayparts come from their schedule; custom and retail products are offered at every daypart and show the dayparts of the pages they're on (no daypart setting) | 12-23 |
+| D72 | Webtrition products' dayparts come from their schedule and aren't set in WAND. (Its other part, no daypart setting on custom products, is superseded by D128) | 12-23 |
 | D73 | Which of a product's dayparts it follows on a page that doesn't serve it, when it has several: when added, the daypart picked in the pick list if it's the product's, else one with no page on the target (All Day), else the first in daypart order, stored as its follow. Items with no follow stored (pasted, copied, older) take the first in daypart order | 12-23 |
 | D74 | The product list, the week build and validation are separate workflows | 12-24 |
 | D75 | This week and next are cached and pre-built overnight, then validated on use, so a week is slow only once; until it's ready the UI says "Building your menu". Replaces "no nightly warm-up" in D29 | 12-24 |
@@ -2655,9 +2876,9 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D101 | Guiding principle: the system adapts to what people actually do and doesn't require them to follow the rules (§1) | 12-24 |
 | D102 | Brands are part of the menu system. Studio owns them; a station points to at most one brand, and the brand belongs to the variant. A brand is always optional | 12-24 |
 | D103 | A concept's brand rules are its approved list and stay strict; off-list station names are linked at the store or company. Suggestions need a person's OK | 12-24 |
-| D104 | A label or signage zone can follow a brand or a station (how it fills: D106) | 12-24 |
+| D104 | A label or signage zone can take suggestions from a brand or a station (D106). Items follow, labels take suggestions (D126) | 12-24 |
 | D105 | A station renamed mid-menu keeps its brand | 12-24 |
-| D106 | For now, following a brand or station only suggests items. A person chooses what each label shows, during review; nothing is filled automatically. Replaces the autofill part of D62 | 12-24 |
+| D106 | A brand or station only suggests items for a label. A person chooses what each label shows, during review; no label is filled automatically (signs: D125). Replaces the autofill part of D62 | 12-24 |
 | D107 | Every item is a projection: importing from a catalog makes a WAND item, and labels, menus and signs read only WAND items | 12-24 |
 | D108 | One standard attribute list. Different spellings of the same thing are one attribute; a source can't create one | 12-24 |
 | D109 | WAND maps each source's fields to attributes in Admin, once per source type; a concept, company or store can change single lines | 12-24 |
@@ -2667,6 +2888,19 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D113 | One inheritance rule everywhere: a value is inherited or locally applied, and a local one can always be reverted to inherited | 12-24 |
 | D114 | Item templates allow several approaches: edit a WAND template or make a new one. An attribute shows only where a visual design uses it | 12-24 |
 | D115 | A higher-level edit keeps values applied below it. The editor sees who has their own value and can choose to replace them. Replaces D4 | 12-24 |
+| D116 | Two ways items are made, both ending in projections: imported from stores and owned by the company (Webtrition), or made at the concept and linked, never imported (retail) | 12-24 |
+| D117 | A store's translation also becomes the company's when the company has none; it stays locally applied at the store that made it. Only translations move up | 12-24 |
+| D118 | A concept controls its items: attributes are locked below it unless it opens them, and price comes from each store. No bulk import. Replaces D18 | 12-24 |
+| D119 | The company's copy of a store's translation follows that store's corrections until someone edits it at the company | 12-24 |
+| D120 | Physical place, menu, position on a menu, and category are four separate things (§6.4) | 12-24 |
+| D121 | Placements and clusters are `location_groups` in code: physical places that organize devices (look and feel, content, hours) and show scheduled menus | 12-24 |
+| D122 | Served at is the only place inside a store where an item's values differ: meal station + daypart for Webtrition, location group + daypart for retail and custom (optional). Nothing per device, menu or position. Long and short text are separate attributes. Widens D60 | 12-24 |
+| D123 | People see "Serving area" for a location group, and "Served at" on items | 12-24 |
+| D124 | A meal station is a category. It can infer the brand, menu and position; types and sub-categories can also decide the position | 12-24 |
+| D125 | Categories and position rules are never required. Signs fill positions where rules exist; otherwise a person places items, or the menu is one mixed list. No rules means no helper logic. Replaces D7 | 12-24 |
+| D126 | An item is scheduled once: Webtrition items in Webtrition, so they follow that schedule wherever they're placed; custom and retail items by placing them in WAND, so they follow nothing. On and Off still win. Extends D70 | 12-24 |
+| D127 | The product shows everywhere it's used and can be removed from those places there; adding happens on the label or menu | 12-24 |
+| D128 | Custom items have dayparts and days, all by default and editable. They decide where the item is offered and where an add starts, not its schedule. The station filter always starts on All, and picking one hides custom items | 12-24 |
 
 ## 19. Open items and proposed decisions
 
@@ -2687,13 +2921,14 @@ build to the proposal until they're confirmed or changed.
 | P10 | Wait before an uncached request falls back | ~5 s | F2b |
 | P11 | Each source's real limits for its first policy | Confirm PAR's daily sync time and other POS rates in phase 2 | §5.2 |
 | P12 | How long archived products are kept | 90 days; 366 days (a year and a day) if they have edits, so an annual or seasonal menu can recall them | §10.5, D68 |
-| P13 | Should labels following a brand or station ever fill automatically, and by what rules (which items deserve a label, which label gets which)? | Open, being thought through. Until then a person chooses (D106) | §4.10 |
+| P13 | Should labels using a brand or station ever fill automatically, and by what rules (which items deserve a label, which label gets which)? | Open, being thought through. Until then a person chooses (D106) | §4.10 |
 
 ## Change log
 
 | Version | Date | Change |
 |---|---|---|
 | 1.0 | 2026-11-25 | Restructured as the reference for approval: infrastructure choices, full schema, flows F1–F11, APIs, build plan |
+| 2.15 | 2026-12-24 | Two ways items are made (new §7.9): imported from stores with translations shared through the company, or made at the concept and only linked. Bulk POS import removed (F3, F4, `concept_source_rules`, `create_mode` `seed`); `editable_below`, `product_values.origins`; D18 superseded. Location groups, menus, positions and categories kept apart, Served at for every kind of item (new §6.4: `location_groups`, `menus`, `menu_positions`, `menu_position_rules`, `location_group_menus`), label description; categories never required (D7 superseded); items follow a schedule only when another system made it, and the product shows and can remove where it's used (§4.9); custom items have editable dayparts and days, all by default (§15.3, `offered_dayparts`, `offered_days`; part of D72 superseded); D116–D128; R-PD-23–29, R-SCH-17–18 |
 | 2.14 | 2026-12-24 | Guiding principle in §1; brands from Studio (new §6.2, `store_place_brands`); labels and zones can follow a brand or station, which suggests items for a person to choose (new §4.10); `items[].brand` in the menu response; attributes, item templates, source maps and per-item source changes (new §7.8, F6 value order); one inheritance rule, and higher-level edits keep local values (new §6.3, D4 superseded); D101–D115, P13; R-PD-14–22, R-SCH-15–16 |
 | 2.13 | 2026-12-24 | Matching across menus by product and variant, with stations and dayparts compared by name (new §6.1: `menu_places`, `menu_place_names`, `source_place_ids`); Compass direct for everything; no assumed menu schedule; product fields (§7.6) and allergens (§7.7, `store_allergen_rules`); D89–D100; R-PD-10–13 |
 | 2.12 | 2026-12-24 | Webtrition workflows and the site list (new §5.8): product list, week build and validation are separate; overnight pre-build; one day per call; empty days checked twice; expected days; routes; one site at a time from Admin; AWS before all sites. `variant_offered_days`, `etl_sites`; `GET /sites`, `PUT /sites`; F1, F2, F2b, F5, F11; menu list check direct from Compass; D74–D88; retention for the new data; R-ETL-11–17 |
