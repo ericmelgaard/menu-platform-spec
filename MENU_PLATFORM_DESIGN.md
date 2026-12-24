@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | **Proposed — awaiting approval.** No build work starts until this is approved. |
-| **Version** | 2.15 · 2026-12-24 |
+| **Version** | 2.16 · 2026-12-24 |
 | **Owner** | Eric Melgaard |
 | **Scope** | Three connected systems behind Operator Hub menus: the **product database** (what an item is), the **ETL server** (every call to Webtrition and POS sources) and **scheduling + validation** (where and when an item shows on smart labels and signage menu zones). Infrastructure, SQL tables, logic, APIs, security, service levels, UI representation and requirements for all three. |
 | **Source of truth** | This file: `MENU_PLATFORM_DESIGN.md` in the public repo [`ericmelgaard/menu-platform-spec`](https://github.com/ericmelgaard/menu-platform-spec). Rendered at https://ericmelgaard.github.io/menu-platform-spec/ (rebuilt on every push). Any rendered page is a copy of it. Change this file first, add a row to the change log, then rebuild. |
@@ -50,7 +50,7 @@ questions from it directly.
 | What must the UI show? | §15 UI representation, requirements `R-UI-*` |
 | What is the testable list of requirements? | §16 Requirements (every one traces to a section) |
 | In what order do we build, and how do we know a phase is done? | §17 Build plan |
-| Why was a choice made? | §18 Decisions (`D1`–`D128`) |
+| Why was a choice made? | §18 Decisions (`D1`–`D137`) |
 | What is still undecided? | §19 Open items and proposed decisions |
 
 **Instructions for AI agents using this document**
@@ -468,8 +468,8 @@ scheduled item uses the days of **the daypart it follows** (D70):
   product's, else one with no page on the target, such as All Day, else its first; D73). Pages already holding it are skipped. Its Off / Auto / On in All pages applies to
   every page it's on.
 - **A Webtrition product's dayparts aren't set in WAND** (D72). Where a Webtrition product is served comes from its
-  schedule, and it isn't a local value (a product's dayparts can't be changed in WAND). Custom products are offered at every
-  daypart and day unless someone narrows that (§15.3); where they show is the pages they're on (listed on the product,
+  schedule, and it isn't a local value (a product's dayparts can't be changed in WAND). Custom products have a Served at entry for every
+  daypart, every day, unless someone narrows that (§15.3); where they show is the pages they're on (listed on the product,
   which can also remove it from them). Retail products are offered everywhere.
 
 ### 4.10 Suggestions from a brand or station
@@ -948,7 +948,8 @@ item can have another name or price:
 | Item | Served at |
 |---|---|
 | Webtrition | Meal station + daypart, always (§6.1) |
-| Retail and custom | Location group + daypart, only where something differs. "All day" is a daypart |
+| Custom | **Section** + daypart, working as Webtrition's meal station does. Starts at Any section (§15.3, D129, D135) |
+| Retail | Location group + daypart, only where something differs. "All day" is a daypart |
 
 - An item can have another name at the drive-thru than in the dining room, and inherits everything else.
 - **Nothing goes deeper:** no values per device, menu or position. A change for one day on one label (§4.3) stays one day.
@@ -1046,8 +1047,8 @@ create table products (
   owner_id     uuid not null,               -- concept for retail, company for webtrition / custom
   mrn          text, portion text,          -- webtrition only; portion '' when none
   template_id  uuid references item_templates,  -- which attributes the item has (§7.8)
-  offered_dayparts  uuid[],                 -- custom only; null = all (§15.3)
-  offered_days      smallint not null default 127,  -- custom only; bit 0 = Sunday (§15.3)
+  all_dayparts boolean not null default true,  -- custom only: a daypart added later is ticked on Any section;
+                                            -- false once someone unticks one there (§15.3)
   size_label   text,                        -- portion or POS size modifier (Cup, Bowl, Large)
   family_key   text,                        -- groups sizes: MRN, or POS parent item id; display only
   name_key     text not null,               -- normalized name, for the name check
@@ -1106,28 +1107,36 @@ create table menu_place_names (              -- every name that means this place
 create table product_variants (              -- Served at: a product at one station or location group in one daypart (§6.4)
   id              uuid primary key,
   product_id      uuid not null references products on delete cascade,
-  station_id      int  not null references menu_places,  -- matched by name (§6.1), not Webtrition's ID;
-                                            -- a location group for retail (§6.4)
-  meal_period_id  int  not null references menu_places,  -- the daypart, matched by name; always with station
+  station_id      int  references menu_places,  -- matched by name (§6.1), not Webtrition's ID;
+                                            -- a location group for retail (§6.4); null = Any section (custom only).
+                                            -- A custom item's section uses this column too (D135)
+  meal_period_id  int  not null references menu_places,  -- the daypart, matched by name
   source_values   jsonb not null default '{}',  -- last seen menu item values: name, price
   detail          jsonb,                    -- nutrition / allergens only when they differ from the product's
   detail_hash     text,
+  offered_days    smallint,                 -- custom only; bit 0 = Sunday, 127 = every day. Webtrition: variant_offered_days
   status          text not null default 'active' check (status in ('active','inactive')),
+                                            -- inactive: no longer served, or removed by hand; its values are kept
   first_seen      date, last_seen date,
-  unique (product_id, station_id, meal_period_id)
+  unique nulls not distinct (product_id, station_id, meal_period_id)
 );
 
 create table product_values (                -- local overrides per level, on the product or one variant
   id          uuid primary key,
   product_id  uuid not null references products,
-  variant_id  uuid references product_variants,  -- null = the product (all its variants)
+  variant_id  uuid references product_variants,  -- one station and daypart
+  station_id  int  references menu_places,  -- one named station or section, all its dayparts (§15.3)
+  any_section boolean not null default false,  -- the same for Any section, which has no station_id
+                                            -- None of the three set = the product
   level       text not null check (level in ('concept','company','store')),
   level_id    uuid not null,
   values      jsonb not null,               -- any attribute, incl. translations {"fr-CA": {...}}
   origins     jsonb not null default '{}',  -- translations: source text, and the store one came up from (§7.9)
-  updated_by  uuid
+  updated_by  uuid,
+  check (num_nonnulls(variant_id, station_id, nullif(any_section, false)) <= 1)
 );
-create unique index on product_values (product_id, coalesce(variant_id, '00000000-0000-0000-0000-000000000000'), level, level_id);
+create unique index on product_values (product_id, coalesce(variant_id, '00000000-0000-0000-0000-000000000000'),
+  coalesce(station_id, -1), any_section, level, level_id);
 ```
 
 ### 7.3 Location products
@@ -2053,8 +2062,10 @@ Runs when a site is switched on (§5.8), and again whenever a new menu template 
 4. **Values** per attribute, first that has one wins:
    1. the scheduled item's `overrides` (this day);
    2. local overrides: store → company → concept (`product_values`); at each level the variant's
-      override beats the product's. The variant is the scheduled item's or, for retail and custom items
-      without one, the item's variant at the target's location group and daypart, or "All day";
+      beats its station's or section's (`station_id`, `any_section`), which beats the product's. The variant is the
+      scheduled item's. For custom items without one, it's the item's variant at the target's section and daypart,
+      else at Any section (§15.3).
+      For retail, it's the one at the target's location group and daypart, or "All day";
    3. if the item names a source for this attribute (`product_attribute_sources`, nearest level), that source's value
       or nothing; steps 4 and 5 are skipped for it (§7.8);
    4. the variant's source values (the day's menu item, or last seen: name, price);
@@ -2531,25 +2542,90 @@ proposed; final wording and components follow the Operator Hub UI style guide (`
 - A single serving location (station + daypart) is chosen for the person, never asked (D71).
 - Every day shows each item once with its seven days, and Mixed where the days differ.
 
-**Custom items in the pick list (D128).** The list is filtered by day and daypart from the page someone is on. Webtrition items
-get those from their source; a custom item has its own, set on the item:
+**One Served at per station or section (D129).** Webtrition and custom items show the same list: one row per meal station,
+or per section for a custom item, with its dayparts, days and price. For a coffee made in WAND:
 
-| On a custom item | Starts as | Can be changed |
+| Served at | Dayparts | Days | Price |
+|---|---|---|---|
+| Any section | All | Every day | $3.00 · Breakfast $2.50 |
+| Outdoor | Lunch, Dinner | Every day | $3.50 |
+
+**Section is the word for custom items (D135).** A Webtrition meal station can stand for a place, a brand, a menu, a zone on
+a menu, a category or a promotion, so "station" is too narrow for a store naming its own. Webtrition items keep "Meal
+station", and the list is headed *Served at* for both. It's a wording difference only: both are stored the same way (§7.2).
+
+**The list only shows; Edit changes (D134).** It looks the same for both kinds of item: a daypart heading with its rows
+under it, each with its days and price. A section in several dayparts is listed once, under a heading naming them ("Lunch,
+Dinner", or "Every daypart"). Rows don't expand. When viewing an item, picking a row shows its details below. On the
+edit page, picking a row opens its edit window: for a custom item, the section, its values, and its dayparts with their own
+days and values.
+
+**One Edit button and one Save (D137).** Both kinds of item have a single Edit, which opens the whole item. If a row was
+picked first, the page opens at Served at with that row highlighted; otherwise it opens at the top. A row's edit window ends
+with Done, and nothing is saved until Save on the page. Cancel changes nothing anywhere.
+
+**A blank value uses the next one up:** daypart, then station or section, then the item. The screen says where each value
+comes from, with Local tags and a way back (§6.3).
+
+**Price is edited at the top only when it's the same everywhere (D136):**
+
+| | At the top of the edit page |
+|---|---|
+| **One price** at every station or section and daypart | Editable. The new price applies everywhere it's served |
+| **Prices differ** | View only: the lowest and highest ("$9.99 – $10.49"), "Differs by station" (or section, or daypart), and a link to Served at, where each is changed |
+
+- So nobody replaces a price they can't see. It switches as people edit: once the prices match, the top is editable again.
+- Applying one price everywhere clears the prices of its own that a row or daypart had at the level being edited.
+- A missing price ($0.00) counts as different, which shows the station that has none. In two stores' menus, 51 items had
+  different prices, and 44 of them had a $0.00 among them.
+- Names and descriptions stay editable at the top. A line there says how many stations or sections use them.
+- **Still to decide:** what a company or concept price does at stores where Webtrition's prices differ by station. By the
+  value order (F6) it would replace them all.
+
+| | Webtrition item | Custom item |
 |---|---|---|
-| **Dayparts** | All | Yes; at least one |
-| **Days** | All seven | Yes; at least one |
+| **Rows come from** | Webtrition's menu | WAND: one row, Any section, when the item is created. People change it or add others |
+| **Station or section, dayparts, days** | View only | Editable |
+| **Name, price, description** | Editable | Editable |
+| **Remove a daypart or row** | Only Webtrition | Yes; at least one section stays, with at least one daypart. To stop using the item, archive it |
 
-- **So a new custom item is always listed** until someone narrows it. Someone who never touches these settings sees every item,
+- **Section is what tells an outdoor menu from an indoor one.** Webtrition makes a station for Outdoor, so an item can be at
+  Grill and at Outdoor with different prices. Custom items do the same with sections.
+- **Someone who never touches it has one row:** Any section, every daypart, every day.
+- **Any section works like any other row.** It can have its own name, price and description, be changed to a named section,
+  or be removed once there's another. An item that's only sold outdoors has just an Outdoor row. Changing a row's section
+  keeps its dayparts, days and values, and the item stays on its labels.
+- **The section list** is one list for the store: its Webtrition meal stations, shown as a group, plus any it adds, matched
+  by name (§6.1). If a menu drops a station, custom items keep it and its values.
+- **Adding a section** starts with the dayparts it already serves, or all of them when that isn't known.
+- **A different portion is a different item,** as in Webtrition, so custom rows have no portion of their own.
+- **Which one a label uses:** the row naming its section, then Any section. If several could fit, the person picks (§6.1).
+- **Removing keeps the values (D130).** Tick the daypart or add the section again and its days and prices are back.
+- **A daypart the store adds later** is ticked by itself on Any section, until someone unticks one there.
+
+Stored, each row is still one variant per daypart, the same as Webtrition's; the row's own values are kept once (§7.2).
+In five weeks of menus at two stores, no Webtrition item was at the same station in two dayparts, so its rows nearly always
+hold one. The price did differ between stations for the same portion.
+
+**Removing a daypart or section that's on labels or signs asks first (D131):** "On 2 Breakfast labels. Remove it there too, or
+keep it?" Kept, it uses the next values up: Any section's when it has that daypart, else the item's own. Cancel changes nothing.
+
+**Custom items in the pick list (D128).** The list is filtered by day and daypart from the page someone is on, and custom
+items are matched on their entries, as Webtrition items are.
+
+- **So a new custom item is always listed** until someone narrows it. Someone who never touches Served at sees every item,
   everywhere.
-- **They say where an item is offered, not where it's scheduled.** Placing it is still its schedule (§4.9). When it's added,
-  they're the starting point: added in Every day it's on for its days, and All pages adds it to the pages of its dayparts.
-  Changing them later doesn't change labels it's already on.
+- **Entries say where an item is offered, not where it's scheduled.** Placing it is still its schedule (§4.9), and it stays
+  On or Off. When it's added, they're the starting point: added in Every day it's on for that daypart's days, and All pages
+  adds it to the pages of its dayparts. Changing an entry's days later doesn't change labels it's already on.
+- **An item on a page uses that station or section and daypart's values** for its name, price and description (above).
 - **They never block.** On another day the item is under Not available, where "Add anyway" works; in another daypart,
   search says where it is ("1 more in Lunch").
-- **Station always starts on All.** It's only ever narrowed by the person, never by how they got to the list. Picking a
-  station hides custom items, which have none; clearing it brings them back.
-- **Filters appear only when the items have them.** Without Webtrition there's no station filter, and custom items are
-  listed with everything else.
+- **The station filter always starts on All.** It's only ever narrowed by the person, never by how they got to the list.
+  Picking one shows the custom items that name it and hides those only at Any section; clearing it brings them back. It's
+  called Section when it includes sections the store added.
+- **Filters appear only when the items have them.** With no Webtrition stations and no named sections there's no such
+  filter, and custom items are listed with everything else.
 
 ### 15.4 Freshness and sources
 
@@ -2570,11 +2646,11 @@ get those from their source; a custom item has its own, set on the item:
 
 - A product card shows the product (one portion or size) and its variants (station + daypart), with
   links to its other sizes (same `family_key`: Cup / Bowl, Small / Medium / Large).
-- Viewing and editing say which: the product (applies to every variant without its own value) or one
-  variant. A variant shows which values it overrides.
+- Viewing says which: the product or one variant. Editing is one page for the product, with its variants under Served at
+  (D137). A variant shows which values it overrides.
 - **On screen, variants are "Served at".** "Variant" is the data term and isn't shown to staff: the
-  list is headed *Served at*, each variant is named by its station and daypart ("Grill · Lunch"),
-  counts read "Served at 3", and editing one is "Edit for Grill · Lunch". Avoid "serving", which
+  list is headed *Served at* and has one row per station, or per section for a custom item, with its dayparts inside
+  (§15.3). Counts are of rows ("Served at 3"), and a row's edit window is "Edit for Grill". Avoid "serving", which
   means serving size in nutrition.
 
 ### 15.7 Archived products
@@ -2678,7 +2754,7 @@ required for the phase named in §17.
 | R-SCH-18 | A Webtrition item follows the same schedule wherever it's placed; a custom item follows nothing | An All Day item on Breakfast and Lunch pages shows on both on All Day's days; off on one leaves the other. A custom item has only On and Off | §4.9, D126 |
 | R-PD-6 | Name check before creating by hand | A duplicate custom name is refused | §7.2 |
 | R-PD-7 | On-demand refresh of one projection | "Update" pulls the recipe and changes values | F9b, D31 |
-| R-PD-8 | Variants inherit product values and can override them per level | A Grill + Lunch name override doesn't change Deli + Lunch; a product edit changes both where not overridden | §6, F6, D61 |
+| R-PD-8 | Variants inherit product values and can override them per level | A Grill + Lunch name override doesn't change Deli + Lunch; a product edit changes both where not overridden. Price follows R-UI-18 | §6, F6, D61, D136 |
 
 ### 16.5 Scheduling (`R-SCH`)
 
@@ -2742,7 +2818,12 @@ required for the phase named in §17.
 | R-UI-11 | Template-ended notice, Archived view with Has edits and delete dates, Archive now per §15.7 | Matches §15.7 | §15.7, D68 |
 | R-UI-12 | Following and All pages per §4.9 and §15.3 | A Lunch-only product added in All pages to a label with Breakfast, Lunch, Dinner pages is on all three, tagged "Follows Lunch" on Breakfast and Dinner, showing on Lunch's days; a product with one station there is added without a question; a custom product goes on every page of its dayparts (all by default) | §4.9, §15.3, D70–D72 |
 | R-UI-13 | The product lists where it's used and can remove it | An item on three labels: the product lists all three with pages and days; removing two leaves the third, and both labels update | §4.9, D127 |
-| R-UI-14 | Custom items work with the pick list's filters | A new custom item is listed on every daypart and day; set to Lunch, Mon–Fri it's listed there only, search finds it from Breakfast, and Add anyway works on Saturday. The list opens with station on All; picking one hides it, clearing brings it back. Changing its days leaves labels it's on alone | §15.3, D128 |
+| R-UI-14 | Custom items work with the pick list's filters | A new custom item is listed on every daypart and day; set to Lunch, Mon–Fri it's listed there only, search finds it from Breakfast, and Add anyway works on Saturday. The list opens with station on All; picking Outdoor hides it, and shows it once it has an Outdoor row. Changing its days leaves labels it's on alone | §15.3, D128, D132 |
+| R-UI-15 | Served at on a custom item | A new item has one row: Any section, every daypart, every day. Give Breakfast its own price: a Breakfast label shows it, Lunch shows the item's, and there's still one row. Untick and tick Breakfast: the price is back. The last section, and its last daypart, can't be removed. A daypart added to the store later is ticked on an item nobody has narrowed | §15.3, D129, D130 |
+| R-UI-16 | Removing a daypart or section that's in use asks | Untick Breakfast on an item that's on 2 Breakfast labels: it names them. Remove takes it off both; Keep leaves it with the next values up; Cancel changes nothing. Removing a section does the same | §15.3, D131 |
+| R-UI-17 | A custom item at its own section | Add Outdoor at $3.50: an Outdoor label shows $3.50, others the item's price. Give Outdoor Lunch $4.00: only Lunch there changes. Remove Outdoor and add it again: both prices are back. A menu without Outdoor leaves the row alone. Change Any section to Outdoor: it's the only row, with the same dayparts and days | §15.3, D129, D132, D135 |
+| R-UI-18 | Price at the top only when it's common | Chicken at $9.99 and $10.49: the top shows the range, view only, and links to Served at. Set the second to $9.99: the top is editable, and $9.50 there changes both. A custom item with its own Breakfast price shows "Differs by daypart" | §15.3, D136 |
+| R-UI-19 | One Edit, one Save | Pick the second station and tap Edit: the page opens at Served at with it highlighted. Change its price, tap Done, then Cancel: nothing changed. Do it again with a new name and Save: both are saved. Webtrition and custom items have the same single Edit button | §15.3, D137 |
 
 ## 17. Build plan
 
@@ -2833,7 +2914,7 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D58 | The product database, ETL and scheduling are specified in one connected document (`MENU_PLATFORM_DESIGN.md` in `menu-platform-spec`) because they share identities, events and data | 11-25 |
 | D59 | No pretend menus: for dates Webtrition hasn't published, the UI says so and offers product search with usual days as a hint; the current cycle is never projected past its menu's end date (D78: expected days inside it) | 11-25 |
 | D60 | Each station + daypart a Webtrition product is served at is a variant; station and daypart are always joined. Matching is by the variant. (Its "portion is not identity" part is superseded by D64) | 11-25 |
-| D61 | Variants inherit the product's values and can override them at each level; a product edit applies to every variant that doesn't override that attribute | 11-25 |
+| D61 | Variants inherit the product's values and can override them at each level; a product edit applies to every variant that doesn't override that attribute. Price: D136 | 11-25 |
 | D62 | Every Webtrition scheduled item names a variant. Logic picks it when it can (page daypart, single station, autofill rule); autofill choosing among several marks it for review | 11-25 |
 | D63 | The same item can't be on a daypart page twice. (Its portion-choice part is superseded by D64) | 11-25 |
 | D64 | Each portion is its own projection (`company, mrn, portion`), with its own station + daypart variants; portions of one MRN share a `family_key` for display only. Choosing a portion can settle the station | 11-25 |
@@ -2894,13 +2975,22 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D119 | The company's copy of a store's translation follows that store's corrections until someone edits it at the company | 12-24 |
 | D120 | Physical place, menu, position on a menu, and category are four separate things (§6.4) | 12-24 |
 | D121 | Placements and clusters are `location_groups` in code: physical places that organize devices (look and feel, content, hours) and show scheduled menus | 12-24 |
-| D122 | Served at is the only place inside a store where an item's values differ: meal station + daypart for Webtrition, location group + daypart for retail and custom (optional). Nothing per device, menu or position. Long and short text are separate attributes. Widens D60 | 12-24 |
+| D122 | Served at is the only place inside a store where an item's values differ: meal station + daypart for Webtrition and custom (D129), location group + daypart for retail. Nothing per device, menu or position. Long and short text are separate attributes. Widens D60 | 12-24 |
 | D123 | People see "Serving area" for a location group, and "Served at" on items | 12-24 |
 | D124 | A meal station is a category. It can infer the brand, menu and position; types and sub-categories can also decide the position | 12-24 |
 | D125 | Categories and position rules are never required. Signs fill positions where rules exist; otherwise a person places items, or the menu is one mixed list. No rules means no helper logic. Replaces D7 | 12-24 |
 | D126 | An item is scheduled once: Webtrition items in Webtrition, so they follow that schedule wherever they're placed; custom and retail items by placing them in WAND, so they follow nothing. On and Off still win. Extends D70 | 12-24 |
 | D127 | The product shows everywhere it's used and can be removed from those places there; adding happens on the label or menu | 12-24 |
-| D128 | Custom items have dayparts and days, all by default and editable. They decide where the item is offered and where an add starts, not its schedule. The station filter always starts on All, and picking one hides custom items | 12-24 |
+| D128 | Custom items are offered at every daypart and day unless narrowed. That decides where the item is listed and where an add starts, not its schedule. The station filter always starts on All; picking one hides custom items that don't name it (D132). (Where it's stored is changed by D129) | 12-24 |
+| D129 | Served at is one row per meal station (section for custom items, D135), with its dayparts inside, for Webtrition and custom items alike. Each daypart can have its own days and values; blank uses the row's, then the item's. Stored as one variant per station or section and daypart. Webtrition's stations, dayparts and days are view only | 12-24 |
+| D130 | A removed daypart or section keeps its values and gets them back when it's added again | 12-24 |
+| D131 | Removing a daypart or section that's on labels or signs asks whether to remove it there too or keep it, using the next values up | 12-24 |
+| D132 | Custom items can be at a section: they start at Any section, which can be changed to, or replaced by, one of the store's Webtrition stations or its own sections. This is how an item differs between an outdoor and an indoor menu | 12-24 |
+| D133 | A custom item in another portion is another item, as with Webtrition, so custom Served at rows have no portion | 12-24 |
+| D134 | The Served at list looks the same for Webtrition and custom items, and its rows don't expand. Changes are made only in Edit | 12-24 |
+| D135 | For custom items a meal station is called a section (Any section, Add section). Webtrition items keep "Meal station"; the heading is Served at for both. Wording only, stored the same way | 12-24 |
+| D136 | Price is editable at the top of an item only when it's the same everywhere it's served. When prices differ, the top shows the range and each is edited only at Served at | 12-24 |
+| D137 | One Edit button for both kinds of item, opening at the picked station or section, and one Save for the whole page | 12-24 |
 
 ## 19. Open items and proposed decisions
 
@@ -2928,6 +3018,7 @@ build to the proposal until they're confirmed or changed.
 | Version | Date | Change |
 |---|---|---|
 | 1.0 | 2026-11-25 | Restructured as the reference for approval: infrastructure choices, full schema, flows F1–F11, APIs, build plan |
+| 2.16 | 2026-12-24 | Served at is one row per meal station, or section for custom items, with its dayparts inside, and custom items can be at sections (§6.4, §15.3, §15.6). Price is edited at the top only when it's common; one Edit and one Save. `products.all_dayparts` and `product_variants.offered_days` replace `offered_dayparts` and `offered_days`; `product_variants.station_id` can be null; `product_values.station_id` and `any_section`; D129–D137; R-UI-15–19 |
 | 2.15 | 2026-12-24 | Two ways items are made (new §7.9): imported from stores with translations shared through the company, or made at the concept and only linked. Bulk POS import removed (F3, F4, `concept_source_rules`, `create_mode` `seed`); `editable_below`, `product_values.origins`; D18 superseded. Location groups, menus, positions and categories kept apart, Served at for every kind of item (new §6.4: `location_groups`, `menus`, `menu_positions`, `menu_position_rules`, `location_group_menus`), label description; categories never required (D7 superseded); items follow a schedule only when another system made it, and the product shows and can remove where it's used (§4.9); custom items have editable dayparts and days, all by default (§15.3, `offered_dayparts`, `offered_days`; part of D72 superseded); D116–D128; R-PD-23–29, R-SCH-17–18 |
 | 2.14 | 2026-12-24 | Guiding principle in §1; brands from Studio (new §6.2, `store_place_brands`); labels and zones can follow a brand or station, which suggests items for a person to choose (new §4.10); `items[].brand` in the menu response; attributes, item templates, source maps and per-item source changes (new §7.8, F6 value order); one inheritance rule, and higher-level edits keep local values (new §6.3, D4 superseded); D101–D115, P13; R-PD-14–22, R-SCH-15–16 |
 | 2.13 | 2026-12-24 | Matching across menus by product and variant, with stations and dayparts compared by name (new §6.1: `menu_places`, `menu_place_names`, `source_place_ids`); Compass direct for everything; no assumed menu schedule; product fields (§7.6) and allergens (§7.7, `store_allergen_rules`); D89–D100; R-PD-10–13 |
