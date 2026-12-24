@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | **Proposed — awaiting approval.** No build work starts until this is approved. |
-| **Version** | 2.16 · 2026-12-24 |
+| **Version** | 2.17 · 2026-12-24 |
 | **Owner** | Eric Melgaard |
 | **Scope** | Three connected systems behind Operator Hub menus: the **product database** (what an item is), the **ETL server** (every call to Webtrition and POS sources) and **scheduling + validation** (where and when an item shows on smart labels and signage menu zones). Infrastructure, SQL tables, logic, APIs, security, service levels, UI representation and requirements for all three. |
 | **Source of truth** | This file: `MENU_PLATFORM_DESIGN.md` in the public repo [`ericmelgaard/menu-platform-spec`](https://github.com/ericmelgaard/menu-platform-spec). Rendered at https://ericmelgaard.github.io/menu-platform-spec/ (rebuilt on every push). Any rendered page is a copy of it. Change this file first, add a row to the change log, then rebuild. |
@@ -50,7 +50,7 @@ questions from it directly.
 | What must the UI show? | §15 UI representation, requirements `R-UI-*` |
 | What is the testable list of requirements? | §16 Requirements (every one traces to a section) |
 | In what order do we build, and how do we know a phase is done? | §17 Build plan |
-| Why was a choice made? | §18 Decisions (`D1`–`D137`) |
+| Why was a choice made? | §18 Decisions (`D1`–`D138`) |
 | What is still undecided? | §19 Open items and proposed decisions |
 
 **Instructions for AI agents using this document**
@@ -893,6 +893,15 @@ company edits it. So that a correction isn't missed:
 - The person editing sees who won't get the change ("12 stores have their own name") and can open that list.
 - **Replace local values** is a separate, deliberate choice, with a confirmation that says how many stores change. It
   needs edit rights at the level being edited, and is kept in the edit history so a store can see what it had.
+
+**Price follows the same rule, with no exception (D138).** A price that isn't locally applied inherits. A company or concept
+price is used at every station, section and daypart below it, except where someone applied a local price. That includes
+stations where Webtrition sends a different price, or none ($0.00): a source's price isn't a local one.
+
+**A Webtrition price should be changed in Webtrition.** It's the system of record for its items (D23), and every store,
+station and system that reads it then agrees. A price set in WAND is for the exception. When someone at the company edits
+the price of a Webtrition item, the screen says so: "This price comes from Webtrition. Change it there if you can. A price
+set here is used at every station, except where a store has set its own."
 
 ### 6.4 Places, menus and positions
 
@@ -2579,8 +2588,7 @@ comes from, with Local tags and a way back (§6.3).
 - A missing price ($0.00) counts as different, which shows the station that has none. In two stores' menus, 51 items had
   different prices, and 44 of them had a $0.00 among them.
 - Names and descriptions stay editable at the top. A line there says how many stations or sections use them.
-- **Still to decide:** what a company or concept price does at stores where Webtrition's prices differ by station. By the
-  value order (F6) it would replace them all.
+- This is about editing at a store. A company or concept price follows normal inheritance (§6.3, D138).
 
 | | Webtrition item | Custom item |
 |---|---|---|
@@ -2824,6 +2832,7 @@ required for the phase named in §17.
 | R-UI-17 | A custom item at its own section | Add Outdoor at $3.50: an Outdoor label shows $3.50, others the item's price. Give Outdoor Lunch $4.00: only Lunch there changes. Remove Outdoor and add it again: both prices are back. A menu without Outdoor leaves the row alone. Change Any section to Outdoor: it's the only row, with the same dayparts and days | §15.3, D129, D132, D135 |
 | R-UI-18 | Price at the top only when it's common | Chicken at $9.99 and $10.49: the top shows the range, view only, and links to Served at. Set the second to $9.99: the top is editable, and $9.50 there changes both. A custom item with its own Breakfast price shows "Differs by daypart" | §15.3, D136 |
 | R-UI-19 | One Edit, one Save | Pick the second station and tap Edit: the page opens at Served at with it highlighted. Change its price, tap Done, then Cancel: nothing changed. Do it again with a new name and Save: both are saved. Webtrition and custom items have the same single Edit button | §15.3, D137 |
+| R-UI-20 | A company price follows inheritance | Company sets $9.50 on an item Webtrition sends at $9.99, $10.49 and $0.00. All three stations show $9.50. A store that applied $11.00 at one station keeps it there; revert it and it shows $9.50. The company's price field says the price comes from Webtrition | §6.3, D138 |
 
 ## 17. Build plan
 
@@ -2991,6 +3000,7 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D135 | For custom items a meal station is called a section (Any section, Add section). Webtrition items keep "Meal station"; the heading is Served at for both. Wording only, stored the same way | 12-24 |
 | D136 | Price is editable at the top of an item only when it's the same everywhere it's served. When prices differ, the top shows the range and each is edited only at Served at | 12-24 |
 | D137 | One Edit button for both kinds of item, opening at the picked station or section, and one Save for the whole page | 12-24 |
+| D138 | Price follows normal inheritance: a company or concept price is used wherever no local price was applied, including where Webtrition's prices differ or are $0.00. A Webtrition price change should be made in Webtrition, and the company's edit screen says so | 12-24 |
 
 ## 19. Open items and proposed decisions
 
@@ -3019,6 +3029,7 @@ build to the proposal until they're confirmed or changed.
 |---|---|---|
 | 1.0 | 2026-11-25 | Restructured as the reference for approval: infrastructure choices, full schema, flows F1–F11, APIs, build plan |
 | 2.16 | 2026-12-24 | Served at is one row per meal station, or section for custom items, with its dayparts inside, and custom items can be at sections (§6.4, §15.3, §15.6). Price is edited at the top only when it's common; one Edit and one Save. `products.all_dayparts` and `product_variants.offered_days` replace `offered_dayparts` and `offered_days`; `product_variants.station_id` can be null; `product_values.station_id` and `any_section`; D129–D137; R-UI-15–19 |
+| 2.17 | 2026-12-24 | A company or concept price follows normal inheritance, and Webtrition prices should be changed in Webtrition (§6.3, D138); R-UI-20 |
 | 2.15 | 2026-12-24 | Two ways items are made (new §7.9): imported from stores with translations shared through the company, or made at the concept and only linked. Bulk POS import removed (F3, F4, `concept_source_rules`, `create_mode` `seed`); `editable_below`, `product_values.origins`; D18 superseded. Location groups, menus, positions and categories kept apart, Served at for every kind of item (new §6.4: `location_groups`, `menus`, `menu_positions`, `menu_position_rules`, `location_group_menus`), label description; categories never required (D7 superseded); items follow a schedule only when another system made it, and the product shows and can remove where it's used (§4.9); custom items have editable dayparts and days, all by default (§15.3, `offered_dayparts`, `offered_days`; part of D72 superseded); D116–D128; R-PD-23–29, R-SCH-17–18 |
 | 2.14 | 2026-12-24 | Guiding principle in §1; brands from Studio (new §6.2, `store_place_brands`); labels and zones can follow a brand or station, which suggests items for a person to choose (new §4.10); `items[].brand` in the menu response; attributes, item templates, source maps and per-item source changes (new §7.8, F6 value order); one inheritance rule, and higher-level edits keep local values (new §6.3, D4 superseded); D101–D115, P13; R-PD-14–22, R-SCH-15–16 |
 | 2.13 | 2026-12-24 | Matching across menus by product and variant, with stations and dayparts compared by name (new §6.1: `menu_places`, `menu_place_names`, `source_place_ids`); Compass direct for everything; no assumed menu schedule; product fields (§7.6) and allergens (§7.7, `store_allergen_rules`); D89–D100; R-PD-10–13 |
