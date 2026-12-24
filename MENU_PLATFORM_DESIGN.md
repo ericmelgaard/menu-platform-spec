@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | **Proposed — awaiting approval.** No build work starts until this is approved. |
-| **Version** | 2.12 · 2026-12-24 |
+| **Version** | 2.13 · 2026-12-24 |
 | **Owner** | Eric Melgaard |
 | **Scope** | Three connected systems behind Operator Hub menus: the **product database** (what an item is), the **ETL server** (every call to Webtrition and POS sources) and **scheduling + validation** (where and when an item shows on smart labels and signage menu zones). Infrastructure, SQL tables, logic, APIs, security, service levels, UI representation and requirements for all three. |
 | **Source of truth** | This file: `MENU_PLATFORM_DESIGN.md` in the public repo [`ericmelgaard/menu-platform-spec`](https://github.com/ericmelgaard/menu-platform-spec). Rendered at https://ericmelgaard.github.io/menu-platform-spec/ (rebuilt on every push). Any rendered page is a copy of it. Change this file first, add a row to the change log, then rebuild. |
@@ -38,13 +38,15 @@ questions from it directly.
 | What SQL tables do we need? | §7 Product database, §8 ETL, §9 Scheduling, §10 Retention, requirements `R-DB-*` |
 | How does data stay fresh? What is cached, what is computed? | §5 Freshness and sync, §5.7 Compute on change, look up on read |
 | How does Webtrition data get in, and which stores are switched on? | §5.8 Webtrition workflows and the site list |
+| How is an item recognized when a new menu replaces an old one? | §6.1 Matching across menus |
+| Which fields does a product have, and who can change them? | §7.6 Product fields, §7.7 Allergens |
 | What does a device or partner receive? | §12.4 Menu response, §12.5 Offline package, §12.6 Errors and limits |
 | How does a specific behavior work? | §11 Logic flows (`F1`–`F15`) |
 | How do people, devices and services authenticate? | §13 Security and access |
 | What must the UI show? | §15 UI representation, requirements `R-UI-*` |
 | What is the testable list of requirements? | §16 Requirements (every one traces to a section) |
 | In what order do we build, and how do we know a phase is done? | §17 Build plan |
-| Why was a choice made? | §18 Decisions (`D1`–`D88`) |
+| Why was a choice made? | §18 Decisions (`D1`–`D100`) |
 | What is still undecided? | §19 Open items and proposed decisions |
 
 **Instructions for AI agents using this document**
@@ -119,7 +121,7 @@ Three systems with separate responsibilities.
 ```mermaid
 flowchart TB
   subgraph Sources
-    W[Webtrition wds<br/>+ menu templates]
+    W[Webtrition, direct<br/>+ menu templates]
     P[POS / retail APIs<br/>full catalog each pull]
   end
   E[ETL server<br/>always on]
@@ -147,7 +149,7 @@ flowchart TB
 |---|---|---|---|
 | I1 | **Three separate systems** (ETL, product DB, scheduling) | The product database serves many APIs and locations beyond menus. Scheduling only places items. Source calls stay in one place. | One combined menu service: mixes the system of record with scheduling, and source outages leak into the UI |
 | I2 | **ETL is an always-on service** answering direct calls. Background work runs on workers or a nightly job. | Rule: no slow DAGs in front of a UI. `validate` and `source-menu` are called while a person waits. | Airflow DAGs on the request path. Airflow is allowed only for the nightly batch. |
-| I3 | **Day-level validation cache in the ETL** (`source_menu_days`): one day per call, for validation and for building weeks | Freshness is per day; today can be re-validated every 15 minutes without re-pulling the week. The wds route the players use never caches items, and the cached WAND route can be 8 days old (§5.8), so this *is* the cache, and it keeps a stale copy when a source is down. | Week snapshots only. Calling the source per request. Keeping dated Webtrition items long. |
+| I3 | **Day-level validation cache in the ETL** (`source_menu_days`): one day per call, for validation and for building weeks | Freshness is per day; today can be re-validated every 15 minutes without re-pulling the week. Webtrition is read direct from Compass, which has no cache (§5.8), so this *is* the cache, and it keeps a stale copy when a source is down. | Week snapshots only. Calling the source per request. Keeping dated Webtrition items long. |
 | I4 | **Product database behind a service request API** | Many callers (scheduling, ETL, other apps). Lets the product DB change inside without breaking callers. | Shared tables joined directly by scheduling |
 | I5 | **`location_products`: a resolved product set per store**, rebuilt on change | Enrichment for every item, the primary list for retail, and the fallback when Webtrition can't answer. A store works when sources are down. | Resolving through the source chain on every read |
 | I11 | **Webtrition scheduling reads the validation response first** (§4) | Webtrition is the system of record for what is on a menu on a date; WAND schedules and validates against that | Scheduling from the product database and only checking against Webtrition afterwards |
@@ -255,7 +257,7 @@ meal periods (from `location_products`) are shown only as a hint.
 as `expected` until Webtrition is asked about the date (§5.8). Nothing is expected past the menu's end
 date, so the rule above still holds there.
 
-How a date counts as not published: Webtrition answers for the store and date with no menu data (wds
+How a date counts as not published: Webtrition answers for the store and date with no menu data (it
 returns no items, or its "no menu data" error), **and a second check agrees** (§5.8: a timeout can look
 like an empty day). The ETL records the day as `not_published` in `source_menu_days` and re-checks it on the normal planning and validation schedule, so the date starts
 linking as soon as Webtrition publishes it.
@@ -572,34 +574,37 @@ it's fetched** (D85). Its loading code was a stand-in; build fetching, caching a
 Webtrition data comes in through three separate workflows, so a slow or failed call in one never blocks
 the others (D74).
 
-| Workflow | Runs | Keeps | Route (D79) |
-|---|---|---|---|
-| **Product list** (F1, F1b) | At setup, when a menu template becomes active, found by the menu list check (below) | Products, their variants, and the dates each variant is offered (`variant_offered_days`) | WAND's cached route |
-| **Week build** (F2b) | Overnight for this week and next; on demand for later weeks | Slim dated rows, this week and next (`source_menu_items`) | WAND's cached route |
-| **Validation** (F2) | Today on the store's policy; other days when someone opens or uses them | Nothing new: it corrects the week build, one day at a time | Compass direct |
+| Workflow | Runs | Keeps |
+|---|---|---|
+| **Product list** (F1, F1b) | At setup, when a menu template becomes active, found by the menu list check (below) | Products, their variants, and the dates each variant is offered (`variant_offered_days`) |
+| **Week build** (F2b) | Overnight for this week and next; on demand for later weeks | Slim dated rows, this week and next (`source_menu_items`) |
+| **Validation** (F2) | Today on the store's policy; other days when someone opens or uses them | Nothing new: it corrects the week build, one day at a time |
 
 **The first load is the only slow one (D75).** This week and next are pre-built overnight, then validated
 when someone uses them. If a week isn't ready, the UI says "Building your menu" and shows each day as it
 arrives.
 
-**Routes, as measured at one lab store on 2026-12-24.** They are estimates until tried at a real store.
+**Route: Compass direct for everything (D89).** `GET /v3/business_units/{unitId}/menu_items` for items and
+`.../locations/{locationId}/menu_templates` for the menu list. The ETL keeps its own copy, so no other cache
+is needed. Measured at one lab store on 2026-12-24: about 4–6 s a day live, about 0.25 MB without
+allergens, nutrients and icons, about 4 MB with them. Failures come back as errors, after about 30 s when it
+stalls. Compass's keys are held as server secrets in Supabase (later AWS), never in a browser, a table or a log.
 
-| Route | Behavior |
+WAND's own routes are not used:
+
+| Route | Why not |
 |---|---|
-| WAND cached, `GET /services/webtrition/client/v2/menuitems` | Each day is cached for 8 days: about 4–6 s the first time, under 1 s after. Returns one row per recipe + station + meal period with `datesPlayed`. A several-day request fetches only its first day and **silently leaves out** other days that aren't cached, so ask for one day at a time. Failures come back as an empty day with no error |
-| Compass direct, `GET /v3/business_units/{unitId}/menu_items` | Live, about 4–6 s a day. Failures come back as errors. About 0.25 MB a day without allergens, nutrients and icons, about 4 MB with them |
-| WAND uncached, `POST /services/webtrition/client/wds` | The players' call. Live, about 6–8 s a day. A timeout can come back as an error, or as a success with no items |
+| `GET /client/v2/menuitems` (cached, one combined row per item) | Merges portions served at the same station and meal, silently leaves out days that aren't cached, and hides failures as empty days |
+| `POST /client/wds` (the players' call) | Not cached, slower, and a timeout can look like a success with no items |
+| `GET /client/menuitems` (cached 24 h, every item separate) | Not needed while the ETL keeps its own copy. The fallback if direct access is ever lost |
 
-Things to handle on the cached route: it groups by recipe, station and meal period but **not portion**, so
-two portions served together become one row (check at a real store before relying on it), and its allergen
-list is filtered, so use the original allergen text.
 
 **Rules for every Webtrition call (D76, D77)**
 
 - **One store, one day per job**, two or three at a time. Multi-day requests fail at some stores. Only a
   failed day is retried.
 - **An empty day is not believed the first time.** It never replaces a saved day, and is never recorded
-  as `not_published`, until a second check on a live route agrees.
+  as `not_published`, until a second check agrees.
 - A paged response is saved only when the number of items received matches the total it reports.
 - Validation asks for the light response and compares it. Full detail is fetched only for new or changed items.
 
@@ -611,8 +616,10 @@ for a day. At the lab store it took 0.3–0.7 s and 40 KB, small enough to run o
   opens a week, on Refresh now, and when a site is switched on. Openings within a minute share one check.
 - **A new menu is loaded as soon as it's seen.** Its product list is read ahead of other background work:
   days in this week and next first, then the rest of its rotation. Items can be scheduled as each day arrives.
-- **These reads go direct to Compass, not through the cached route**, which may have saved the same days before
-  the menu existed. The same applies when a menu's start or end date changes.
+- **No assumed schedule (D90).** People create and replace menus whenever they choose. Nothing depends on how
+  often menus change or how long they run; only the dates each menu has.
+- A menu can be listed before it starts (seen at a real store), so its items can be scheduled ahead. A change
+  to a menu's start or end date reloads it.
 - **A menu that disappears** needs a second check that agrees before its products are archived (§10.5).
 - **An item added to an existing menu** doesn't change the menu list. It's found when its day is validated:
   today on the policy, other days when someone opens the week or presses Refresh now.
@@ -706,6 +713,46 @@ apart from Supabase-only features (Cron, Queues, Realtime), so only those parts 
 - **Every Webtrition scheduled item names a variant.** That is what tells scheduling which menu item it
   stands for (D60–D62).
 
+### 6.1 Matching across menus
+
+Webtrition gives every meal period and station a **new ID in every menu**, even when the names are the same.
+At one real store, "flame - daily features" for Lunch had a different ID in each menu that replaced the
+last. IDs can't identify a variant.
+
+**An item is matched by its product and its variant (D91):**
+
+| Part | Compared by |
+|---|---|
+| Product | Recipe number (MRN) + portion. Never by product name: names are edited, and another recipe with the same name can have different allergens |
+| Variant ("Served at") | Station + daypart, **by name** |
+
+- Names are compared without regard to capitals, punctuation or extra spaces (`name_key`), so "Chef Pick's"
+  and "Chef Picks" are the same place.
+- Each station and daypart name gets a **WAND place ID** (`menu_places`). Everywhere in this document,
+  `station_id` and `meal_period_id` mean that ID. Webtrition's own IDs are kept in `source_place_ids` and
+  only used to read a day's items.
+- **Within one menu, the ID decides; across menus, the name does (D98).** For each station or meal period:
+  1. If its ID is already known for that menu, it's the same place, whatever it's called now.
+  2. If the ID is new, look the name up in `menu_place_names`.
+  3. If the name is new too, it's a new place.
+- **A station renamed while its menu is running** keeps its ID, so step 1 recognizes it. The place takes the new
+  name, and the new name is added to `menu_place_names` beside the old one. Schedules and local prices are
+  untouched, and the next menu matches by either name. The menu list check (§5.8) carries station names, so
+  a rename is seen within about 15 minutes.
+- **If the new name already belongs to another place,** the two aren't merged. The station keeps its place for
+  this menu and is flagged for a person to check.
+- **If one menu uses a renamed station's old name for a different ID,** that's a new station: it gets its own
+  place and takes over the old name.
+- When a station is renamed between menus, nothing links the two. Its items show as `missing`, and a person can
+  link the new name to the old place.
+- **When a new menu replaces an old one,** a scheduled item keeps working if the new menu serves the same
+  product at the same variant. Its local names and prices stay. If not, it's `missing` on those dates.
+- Auto items still show only on dates the new menu serves them.
+- **The same variant twice on one date** happens when two running menus use the same station name, or one menu
+  lists an item twice (about 1% of daily items at the two stores checked). It's one item to staff. The day's
+  link uses the one **with a price**; if several have one, the menu that started most recently, then the lowest
+  sort order (D97).
+
 ## 7. Data model: product database
 
 Postgres. All tables have `created_at` / `updated_at` unless shown otherwise.
@@ -794,11 +841,27 @@ create table product_source_values (         -- harvested by the ETL, already ma
   harvested_at  timestamptz not null
 );
 
+create table menu_places (                   -- a station or daypart, known by its name (§6.1)
+  id          int primary key generated always as identity,
+  company_id  uuid not null,
+  kind        text not null check (kind in ('station','meal_period')),
+  name        text not null                  -- the name shown; follows a rename (§6.1)
+);
+
+create table menu_place_names (              -- every name that means this place
+  company_id  uuid not null,
+  kind        text not null,
+  name_key    text not null,                 -- normalized: no capitals, punctuation or extra spaces
+  place_id    int  not null references menu_places,
+  linked_by   text not null,                 -- 'etl', or the user who linked a renamed station
+  primary key (company_id, kind, name_key)
+);
+
 create table product_variants (              -- a product (MRN + portion) at one station in one daypart (§6)
   id              uuid primary key,
   product_id      uuid not null references products on delete cascade,
-  station_id      int  not null,            -- Webtrition meal station
-  meal_period_id  int  not null,            -- Webtrition meal period = the daypart; always with station
+  station_id      int  not null references menu_places,  -- matched by name (§6.1), not Webtrition's ID
+  meal_period_id  int  not null references menu_places,  -- the daypart, matched by name; always with station
   source_values   jsonb not null default '{}',  -- last seen menu item values: name, price
   detail          jsonb,                    -- nutrition / allergens only when they differ from the product's
   detail_hash     text,
@@ -930,6 +993,47 @@ create table product_category_items (
 );
 ```
 
+### 7.6 Product fields
+
+Taken from what the playground's screens use and what Webtrition sends (D92).
+
+| Belongs to | Fields |
+|---|---|
+| **Product** (recipe + portion) | WAND ID, MRN, portion, name, label name, description, ingredients, allergens (§7.7), calories, nutrition, dietary icons, price, barcode (GTIN), gram weight, combo contents, status, which fields have local edits |
+| **Variant** ("Served at") | Station, daypart, dates offered per menu; name, price or portion when they differ from the product's |
+| **One day** | Date, Webtrition menu item ID, menu, sort order, name and price as sent that day |
+| **Store** | Unit and location numbers, allergen list and approval (§7.7) |
+
+- **Label name** is separate from the product name: lists and search use the name, labels show the label name
+  when it's set.
+- A missing price is "no price", not 0.00.
+- **Locked on Webtrition products (D96):** allergens, nutrition, calories and ingredients can't be
+  edited, because they're safety and nutrition facts. Name, label name, description, price and icons can.
+- **Not in Webtrition's menu data:** product photos and translations. There's room for both; neither is built yet (D99).
+
+### 7.7 Allergens
+
+Webtrition sends one allergen text per item. It holds more than the major allergens (gluten, garlic, pork and
+others), and a `*` marks one that's **at risk** rather than contained.
+
+- **The source text is stored as sent**, with each entry's at-risk mark. What's shown is worked out from it.
+- **What's shown (D93):** only the Big 9 in the US: Eggs, Fish, Milk, Peanuts, Sesame, Shellfish, Soybeans, Tree
+  Nuts, Wheat. Canada adds Mustard and Sulphites. Always in alphabetical order.
+- **At-risk allergens are included in that list (D94)**, not shown separately. The mark is kept in the data.
+- Off by default: a store shows allergens only once that's approved (D100).
+- **"Ask Us"** text, sent when an item's allergen data is blocked, is shown in full in place of the list.
+- **No allergen text means unknown.** It's never shown as "no allergens".
+- WAND's `mayContain` field is not used. It holds whatever isn't in the Big 9, not a "may contain" list.
+
+```sql
+create table store_allergen_rules (
+  store_id          uuid primary key,
+  allergen_set      text not null check (allergen_set in ('us_9','ca_11')),
+  display_approved  boolean not null default false,
+  changed_by        text, changed_at timestamptz
+);
+```
+
 ## 8. Data model: ETL
 
 ```sql
@@ -990,7 +1094,7 @@ create table source_menu_items (             -- one dated Webtrition menu item; 
   service_date        date not null,
   menu_item_id        int  not null,        -- unique per date / meal period / station
   menu_collection_id  int,                  -- template it came from (F1b)
-  meal_period_id      int, station_id int,
+  meal_period_id      int, station_id int,  -- WAND places (§6.1), already translated from Webtrition's IDs
   mrn                 text, portion text,  -- with mrn: the product
   variant_id          uuid,                 -- product_variants row for mrn + portion + station + meal period
   source_sort         int,
@@ -1019,6 +1123,15 @@ create table source_cycles (                 -- Webtrition menu cycle per store
   detected_at          timestamptz not null, -- when WAND first saw it
   seeded_at            timestamptz,          -- null = seed still needed
   primary key (store_id, menu_collection_id)
+);
+
+create table source_place_ids (              -- Webtrition's IDs in one menu → WAND places (§6.1)
+  store_id            uuid,
+  menu_collection_id  int,
+  source_id           int  not null,         -- Webtrition's station or meal period ID
+  place_id            int  not null,
+  primary key (store_id, menu_collection_id, source_id),
+  foreign key (store_id, menu_collection_id) references source_cycles on delete cascade
 );
 
 create table template_products (             -- which products a store's menu template contains (§10.5)
@@ -1065,7 +1178,7 @@ create table dayparts (
   id                      uuid primary key,
   store_id                uuid not null,
   name                    text not null, sort int, color text,
-  source_meal_period_ids  int[]             -- which Webtrition meal periods feed it
+  source_meal_period_ids  int[]             -- which meal period places (§6.1) feed it
 );
 
 create table daypart_hours (                 -- when each daypart runs, per weekday, store time zone
@@ -1117,7 +1230,7 @@ create table menu_autofill_rules (
   week_id         uuid not null references menu_weeks on delete cascade,
   daypart_id      uuid not null references dayparts,
   kind            text not null check (kind in ('source','category')),
-  station_id      int, meal_period_id int,  -- 'source': from the Webtrition week; sets the variant
+  station_id      int, meal_period_id int,  -- 'source': places (§6.1) from the Webtrition week; sets the variant
   category_id     uuid,                     -- 'category': retail menus, signage zones
   max_items       int,                      -- or the zone's reported capacity
   sort            int
@@ -1320,7 +1433,7 @@ on Webtrition.
 
 | Load | Estimate | How the design handles it |
 |---|---|---|
-| **Webtrition validation** | 5,000 stores × 96 one-day pulls = ~480,000 wds calls a day; ~6/s on average, several times that at morning peaks. Each call takes 3–6 s, so ~100+ in flight at peak. | Validate only stores with active targets, only inside their window; one-day pulls; single-flight. **Biggest external dependency:** confirm WAND wds / Compass capacity, and consider calling Compass directly where it's faster (3.3 s vs 4–6 s measured). Lengthen `validate_every` outside meal periods if needed. |
+| **Webtrition validation** | 5,000 stores × 96 one-day pulls = ~480,000 calls a day; ~6/s on average, several times that at morning peaks. Each call takes 3–6 s, so ~100+ in flight at peak. | Validate only stores with active targets, only inside their window; one-day pulls; single-flight. **Biggest external dependency:** confirm WAND wds / Compass capacity, and consider calling Compass directly where it's faster (3.3 s vs 4–6 s measured). Lengthen `validate_every` outside meal periods if needed. |
 | **Device reads** | 250,000 targets polling every minute = ~4,000 requests/s, nearly all `304` | Reads hit precomputed `resolved_menus` by hash (cacheable in Redis or at the edge); push (webhooks / AIMS) preferred so most devices don't poll |
 | **Fan-out from one edit** | A company edit (a translation) over 300 stores re-resolves up to 300 × 50 targets × 14 days × 4 dayparts ≈ 840,000 menus; a concept edit can reach millions | Only menus containing that product (index product → scheduled items); queued in batches, **today first**, then this week, then next; idempotent and coalesced (several edits to one product = one rebuild) |
 | **Storage** | ~70–100 MB for a large store, much less for most; worst case ~500 GB for 5,000 large stores | Bounded by retention; Default Week by reference keeps schedules small; date partitions; shard by company (for example Citus) beyond a few TB |
@@ -1427,7 +1540,7 @@ Runs when a site is switched on (§5.8), and again whenever a new menu template 
    `validate` job (Webtrition: today only, `validate_days = 1`; near close, tomorrow too).
 2. The worker checks the rate limiter (`next_allowed_at`, `daily_quota`). If not allowed, it waits; the
    data stays as is and turns `stale` once past `max_age`.
-3. Pull the day(s), one day per call, on a live route (§5.8), with allergen menus included. An empty day is
+3. Pull the day(s), one day per call, direct from Compass (§5.8), with allergen menus included. An empty day is
    checked a second time before it counts. Single-flight: a job already queued for
    the same store and days is reused.
 4. Compare the payload hash with `source_menu_days`:
@@ -1931,7 +2044,7 @@ create table api_clients (
 ### 14.2 What to measure
 
 Validation lag per store; share of items `stale` / `unvalidated`; queue depth and wait by priority; job
-failures per source; wds response time; source-change-to-device time; webhook failures; fan-out backlog
+failures per source; Webtrition response time; source-change-to-device time; webhook failures; fan-out backlog
 (today, this week, next week); `304` ratio; API p95 per endpoint; offline devices by last report.
 
 ### 14.3 Alerts
@@ -2082,14 +2195,14 @@ required for the phase named in §17.
 | R-ETL-6 | Change detection by hash; only changes trigger re-resolving | An unchanged pull writes only `fetched_at` | §5.4 |
 | R-ETL-7 | Every new Webtrition MRN + portion becomes a company projection; every new station + daypart for it becomes a variant | A new portion appears in `location_products` as its own product, and a new station for it as a variant, after the pull that saw it | D9, D60, D64 |
 | R-ETL-8 | POS items wait in the staging catalog unless mapped or auto-imported | A new unmapped POS item creates no product | F3, D20 |
-| R-ETL-9 | `allergenMenu: "all"` on every wds call | Retail Allergen menus return items | §5.1, F1 |
+| R-ETL-9 | Allergen menus included on every menu item and menu list call (`allergenMenus: "All"`) | Retail Allergen menus return items | §5.1, F1 |
 | R-ETL-10 | POS items with size modifiers become one catalog entry and projection per size, grouped by `family_key` | A fountain drink with S/M/L gives three catalog entries and, once mapped, three projections | F3, D65 |
 | R-ETL-11 | Webtrition jobs run only for stores switched on in the site list, checked by the ETL | A job for a store that is off is refused; switching on a second site returns `409` during the build stage | §5.8, D80 |
 | R-ETL-12 | One store and one day per Webtrition call; only failed days are retried | Block one day of a week: the other six are saved, and only that day is asked for again | §5.8, D76 |
 | R-ETL-13 | An empty day never replaces a saved day until a second live check agrees | Return an empty success for a day with items: the saved items stay | §5.8, D77 |
 | R-ETL-14 | This week and next are pre-built overnight for switched-on sites | The first open of the morning reads the cache; no source call is waited on | F11, D75 |
 | R-ETL-15 | Expected days come from stored dates and stop at the menu's end date | A week inside the range shows Expected items; the day after the end date shows none | §5.8, D78 |
-| R-ETL-16 | A new menu is found by the direct menu list check and loaded at once | Add a menu at a test store: it is seeded after the next check, this week's days first, without using the cached route | §5.8, F1b, D83 |
+| R-ETL-16 | A new menu is found by the direct menu list check and loaded at once | Add a menu at a test store: it is seeded after the next check, this week's days first | §5.8, F1b, D83 |
 | R-ETL-17 | A failed, empty or single menu list check never archives products | Return an empty menu list once: nothing changes state | §5.8, D86 |
 
 ### 16.4 Products (`R-PD`)
@@ -2102,6 +2215,10 @@ required for the phase named in §17.
 | R-PD-4 | POS mapping once per concept covers every store on that POS | Map at the lab store; every store links | F4, D19, D21 |
 | R-PD-5 | Per store: archived as soon as no active or upcoming menu template contains it, or by hand; back to active when a template contains it again; never while scheduled ahead; custom and retail archived after 90 days unused, restored by hand | When a template ends, its products in no other active or upcoming template are gone from lists and quick add after that day's check; a new template with one brings it back with its edits. A custom item on no target for 90 days is archived | §10.5, F1b, D68, D69 |
 | R-PD-9 | Archived products are purged 90 days after archiving, or 366 days if customized, per store, then company-wide when no store has them | An unedited product archived 90 days ago is deleted; one with a company translation is kept until day 366; one still referenced is skipped and logged | §10.5, D68 |
+| R-PD-10 | Items match across menus by product and by station and daypart name | Replace a menu with a copy that has new station IDs: scheduled items stay `linked` and keep their local prices | §6.1, D91 |
+| R-PD-11 | Allergens shown follow the store's list, in alphabetical order, at-risk ones included | "Milk, Gluten, Soy*, Mustard" shows "Milk, Soybeans" in the US and "Milk, Mustard, Soybeans" in Canada | §7.7, D93, D94 |
+| R-PD-12 | Blocked or missing allergen data is never shown as none | An item with "Ask Us" shows that text; one with no text shows as unknown | §7.7, D95 |
+| R-PD-13 | A station renamed during a running menu keeps its schedules and local values, and the next menu matches the new name | Rename a station with the same ID: items stay `linked`. Then load a menu with new IDs and the new name: still `linked` | §6.1, D98 |
 | R-PD-6 | Name check before creating by hand | A duplicate custom name is refused | §7.2 |
 | R-PD-7 | On-demand refresh of one projection | "Update" pulls the recipe and changes values | F9b, D31 |
 | R-PD-8 | Variants inherit product values and can override them per level | A Grill + Lunch name override doesn't change Deli + Lunch; a product edit changes both where not overridden | §6, F6, D61 |
@@ -2273,7 +2390,7 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D76 | Webtrition is asked for one store and one day per call, because multi-day requests fail at some stores | 12-24 |
 | D77 | An empty day never replaces saved data until a second live check agrees | 12-24 |
 | D78 | Expected days: inside a menu's active range, dates not yet asked about are shown from the stored offered dates, labeled Expected | 12-24 |
-| D79 | WAND's cached route for the product list and week build; Compass direct for validation and new menus. Before a real store is switched on, confirm Compass allows this use of the keys, held on the server only | 12-24 |
+| D79 | ~~WAND's cached route for the product list and week build; Compass direct for validation and new menus~~ Superseded by D89 | 12-24 |
 | D80 | Admin keeps the site list; the ETL works only for sites switched on there. One site during the build stage | 12-24 |
 | D81 | The platform moves to AWS before all Webtrition stores are switched on | 12-24 |
 | D82 | The product database, ETL tables and site list live in Studio's project; Admin and Operator Hub reach them through its API | 12-24 |
@@ -2283,6 +2400,18 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D86 | The product retention policy (D68, D69) applies to everything the Webtrition workflows load; offered dates last one cycle, and expected days are never stored | 12-24 |
 | D87 | The lab store is switched on first, then one real store | 12-24 |
 | D88 | Archiving follows only the menu list and which menus are active or upcoming, never how long an item went unserved | 12-24 |
+| D89 | Webtrition is read direct from Compass for everything, with the keys held as server secrets; WAND's combined route isn't used because it merges portions and hides missing days. Supersedes D79 | 12-24 |
+| D90 | No assumed menu schedule: people create menus when they choose, and only each menu's own dates count | 12-24 |
+| D91 | Items are matched by product (MRN + portion) and variant (station + daypart); the station and daypart are compared by name, because Webtrition's IDs change with every menu. Refines D60 | 12-24 |
+| D92 | Product fields per §7.6 | 12-24 |
+| D93 | Allergens shown are the Big 9 (US) or those plus Mustard and Sulphites (Canada), alphabetical, worked out from the stored source text | 12-24 |
+| D94 | At-risk allergens are included in the allergen list shown, and recorded as at risk | 12-24 |
+| D95 | "Ask Us" text is shown in full; no allergen text means unknown, never "no allergens" | 12-24 |
+| D96 | Webtrition's allergen, nutrition, calorie and ingredient values can't be edited | 12-24 |
+| D97 | When a variant appears more than once on a date, use the one with a price, then the most recently started menu, then the lowest sort order | 12-24 |
+| D98 | Within one menu a station or daypart is recognized by its Webtrition ID, so a rename keeps schedules and local values; across menus it is recognized by any name it has had | 12-24 |
+| D99 | Leave room for product photos and translations; build neither yet | 12-24 |
+| D100 | Allergens are off on displays until approved for the store | 12-24 |
 
 ## 19. Open items and proposed decisions
 
@@ -2309,6 +2438,7 @@ build to the proposal until they're confirmed or changed.
 | Version | Date | Change |
 |---|---|---|
 | 1.0 | 2026-11-25 | Restructured as the reference for approval: infrastructure choices, full schema, flows F1–F11, APIs, build plan |
+| 2.13 | 2026-12-24 | Matching across menus by product and variant, with stations and dayparts compared by name (new §6.1: `menu_places`, `menu_place_names`, `source_place_ids`); Compass direct for everything; no assumed menu schedule; product fields (§7.6) and allergens (§7.7, `store_allergen_rules`); D89–D100; R-PD-10–13 |
 | 2.12 | 2026-12-24 | Webtrition workflows and the site list (new §5.8): product list, week build and validation are separate; overnight pre-build; one day per call; empty days checked twice; expected days; routes; one site at a time from Admin; AWS before all sites. `variant_offered_days`, `etl_sites`; `GET /sites`, `PUT /sites`; F1, F2, F2b, F5, F11; menu list check direct from Compass; D74–D88; retention for the new data; R-ETL-11–17 |
 | 2.11 | 2026-12-23 | Dayparts: a scheduled item follows a daypart's days (new §4.9); All pages adds to every page; a single serving location is never asked; a daypart isn't a product attribute, custom and retail products are offered at every daypart. F8 rule 2, §15.3; D70–D73; R-UI-12 |
 | 2.10 | 2026-12-18 | Variants are shown to staff as **Served at** ("Grill · Lunch"); "variant" is the data term only (glossary, §15.6). Avoid "serving" (serving size) |
