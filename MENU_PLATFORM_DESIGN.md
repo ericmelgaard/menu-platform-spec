@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | **Proposed — awaiting approval.** No build work starts until this is approved. |
-| **Version** | 2.22 · 2026-12-25 |
+| **Version** | 2.23 · 2026-12-25 |
 | **Owner** | Eric Melgaard |
 | **Scope** | Three connected systems behind Operator Hub menus: the **product database** (what an item is), the **ETL server** (every call to Webtrition and POS sources) and **scheduling + validation** (where and when an item shows on smart labels and signage menu zones). Infrastructure, SQL tables, logic, APIs, security, service levels, UI representation and requirements for all three. |
 | **Source of truth** | This file: `MENU_PLATFORM_DESIGN.md` in the public repo [`ericmelgaard/menu-platform-spec`](https://github.com/ericmelgaard/menu-platform-spec). Rendered at https://ericmelgaard.github.io/menu-platform-spec/ (rebuilt on every push). Any rendered page is a copy of it. Change this file first, add a row to the change log, then rebuild. |
@@ -744,7 +744,7 @@ served nothing on a holiday, which is why expected days always need validation.
 
 | Data | Kept |
 |---|---|
-| Products and their Served at entries | While an active or upcoming menu contains them. Then archived at once, and purged after **90 days, or 366 days if they have edits** (P12) |
+| Products and their Served at entries | While an active or upcoming menu contains them. Then **7 days** of Archiving soon, archived unless in use, and purged after **30 days, or 366 days if they have edits** (§10.5, P12) |
 | Dates offered | One cycle of each active or upcoming menu; deleted when the menu ends |
 | Built weeks (dated menu items) | This week and next; past days are dropped |
 | Later weeks someone opened | Until older than `max_age`, then fetched again when opened |
@@ -753,7 +753,7 @@ served nothing on a holiday, which is why expected days always need validation.
 | Request history (`etl_runs`) | 30 days; switch changes (`etl_site_changes`) for good |
 
 - **Archiving needs proof.** A failed or empty menu list check changes nothing; a menu has to be missing in two
-  checks before its products are archived. Scheduled-ahead products are never archived.
+  checks before its products are archived. Products in use are never archived by themselves (§10.6).
 - **A menu that never serves anything adds no products**, because products come from the items it serves, not
   from the menu list. This keeps out the catalog's old and unserved rows.
 - **Only the menu list decides (D88).** A product is archived when no active or upcoming menu contains it, never
@@ -910,6 +910,10 @@ source maps, item templates, and per-item source changes.
 - **Inherited:** nothing is set here, so the nearest level above supplies it, and its later changes arrive.
 - **Locally applied:** set here. It's used here and below.
 - **Revert to inherited:** removes what was set here, and the value from above comes back. It's always available.
+
+**What's typed when an item is made is the item's own value (D166),** not a local one, even when a store makes it. So an edit
+in Studio reaches the store that made it. Anything that store changes after the item is approved is locally applied, like any
+other store's.
 
 Every screen shows which of the two applies and, when inherited, where it comes from. Only the difference is stored, never
 a copy of what's above.
@@ -1090,17 +1094,26 @@ create table products (
   size_label   text,                        -- portion or POS size modifier (Cup, Bowl, Large)
   family_key   text,                        -- groups sizes: MRN, or POS parent item id; display only
   name_key     text not null,               -- normalized name, for the name check
+  review       text check (review in ('waiting','approved','declined')),  -- custom only (§10.6)
+  review_requested_at timestamptz,          -- the latest request; review_requests counts them
+  review_requests smallint not null default 0,
+  reviewed_by  text, reviewed_at timestamptz, review_note text,  -- why it was declined
+  made_at_store uuid references stores,     -- custom made in Operator Hub; null when made in Studio
+  all_stores   boolean not null default false,  -- custom only: offered at every store of the company, later ones too;
+                                            -- false = only the stores in location_products
   status       text not null default 'active' check (status in ('active','archived','retired')),
                                             -- archived: archived at every store that has it (§10.5); retired: by hand
   first_seen   date, last_seen date,
   created_by   text not null,               -- 'etl', 'seed', or a user id
   check (kind = 'option' or (kind = 'retail') = (owner_level = 'concept')),
+  check ((kind = 'custom') = (review is not null)),
   check (kind <> 'webtrition' or (mrn is null) = (combo_key is not null))
 );
 create unique index on products (owner_id, mrn, portion) where kind = 'webtrition' and mrn is not null;
 create unique index on products (owner_id, combo_key)    where combo_key is not null;
 create index on products (owner_id, family_key);
-create unique index on products (owner_id, name_key)     where kind in ('retail','custom');
+create unique index on products (owner_id, name_key)     where kind = 'retail' or all_stores;
+                                            -- the service also refuses a second custom name at one store (§10.6)
 
 -- Attributes, item templates, maps per source and per-item changes: §7.8
 
@@ -1191,10 +1204,13 @@ create table location_products (             -- each store's resolved product se
   meal_periods    int[], station_ids int[],
   status          text not null default 'active' check (status in ('active','archived')),  -- §10.5
   last_seen       date,                     -- last date the store's source served it (any variant); for display only
-  last_used       date,                     -- custom and retail: last placed, shown, created or edited (§10.5)
+  last_used       date,                     -- the last day it was in use here (§10.6); null = never
+  archive_on      date,                     -- Archiving soon (§10.5): the day it's archived by itself; null when no clock is running
+  delays          smallint not null default 0,  -- how many times someone chose Keep longer
   archived_at     timestamptz,
   customized      boolean not null default false,  -- has edits (§10.5): kept longer once archived
-  purge_after     date,                     -- archived_at + 90 days, or + 366 when customized
+  purge_after     date,                     -- archived_at + 30 days, or + 366 for a customized Webtrition product;
+                                            -- null when a store archived an approved product for itself
   archived_by     text,                     -- 'auto' or a user id
   version         bigint not null,
   resolved_at     timestamptz not null,
@@ -1485,6 +1501,9 @@ translate it twice.
 - Only translations move up. A store's own name, price or icon says something about that store, so it stays there.
 - The source text is saved with each translation. If the name it translates has since changed, or a store
   shows a different name, the translation is flagged to check.
+
+**Custom products** have no source. The company owns them, whether they're made in Studio or in Operator Hub. One made in
+Operator Hub starts at that store only and waits for approval in Studio (§10.6).
 
 **Brand down: the concept keeps control (D118).** There is one version of a brand's item, called the same thing
 everywhere, but its price is different at each location.
@@ -2019,7 +2038,7 @@ for 30 days; `package_deliveries` keeps 8 weeks, like `shown_menus`.
 |---|---|---|---|
 | Dated Webtrition menu items | `source_menu_items`, `source_menu_days` | Today through next week, plus days fetched for future weeks until they're past `max_age` | Validation and planning only; Webtrition is the system of record |
 | POS staging catalog | `source_catalog_items` | Current catalog; gone items 30 days after `gone_at` | Mapping work and change detection |
-| Products (projections) | `products`, `product_links`, `product_source_values`, `product_values`, `location_products` | Per store: archived as soon as no active or upcoming menu template contains it; purged 90 days after archiving, or 366 days if it has edits (§10.5); retired by hand | Identity across dates and APIs, without unbounded growth |
+| Products (projections) | `products`, `product_links`, `product_source_values`, `product_values`, `location_products` | Per store: archived 7 days after no active or upcoming menu template contains it, unless in use; purged 30 days after archiving, or 366 days if it has edits (§10.5); retired by hand. Products made in WAND: §10.6 | Identity across dates and APIs, without unbounded growth |
 | Store product sets | `location_products` | Always current; rebuilt on change | Enrichment and fallback |
 | Menu cycles | `source_cycles`, `template_products` | Current and next template; ended ones 1 year | Seeding, template detection, and deciding what is on the menu |
 | Offered dates | `variant_offered_days` | One rotation of each active or upcoming menu; removed when the menu ends | Expected days (§5.8) |
@@ -2065,7 +2084,7 @@ every dated row instead (§8, I13) would add about 25 MB per store for the cache
 - A daily job (F11) drops expired partitions, deletes past-window `source_menu_days`, deletes
   `menu_weeks` older than 8 weeks (their scheduled items cascade; links drop with their date
   partitions), and ages out catalog rows and terms.
-- Products are archived and purged per §10.5. Nothing else in retention deletes products.
+- Products are archived and purged per §10.5 and §10.6. Nothing else in retention deletes products.
 
 ### 10.4 Scale as an enterprise service
 
@@ -2106,9 +2125,13 @@ any active or upcoming template at the store contains it.
 
 | State | When | Effect |
 |---|---|---|
-| `active` | An active or upcoming menu template at the store contains it | Normal |
-| `archived` (**Archived**) | **At once:** the day the templates check finds no active or upcoming template containing it. Its menu has passed, so there's no reason to keep it in front of people. Also by hand (**Archive now**) | Soft delete: out of lists, quick add, counts and the UI's product rows; found only in the Archived view and as "N archived match" in search. Nothing is deleted: links and `product_values` (all levels, product and variants) stay |
-| purged | **90 days** after `archived_at`; **366 days** (a year and a day) if it has edits (`customized`) | Deleted for good (below) |
+| `active` | An active or upcoming menu template at the store contains it, or it's in use | Normal |
+| `active` with `archive_on` set (**Archiving soon**) | For **7 days** from the day the templates check finds no active or upcoming template containing it, or from the day it's no longer in use after that | Still listed and can be used, marked "Archiving soon" with the day, and "Not updated since {date}" |
+| `archived` (**Archived**) | On `archive_on`, when nobody used it or kept it longer. Also by hand (**Archive now**) | Soft delete: out of lists, quick add, counts and the UI's product rows; found only in the Archived view and as "N archived match" in search. Nothing is deleted: links and `product_values` (all levels, product and variants) stay |
+| purged | **30 days** after `archived_at`; **366 days** (a year and a day) if it has edits (`customized`) | Deleted for good (below) |
+
+**The same clock runs for custom products waiting for approval (D167):** 7 days of Archiving soon, archived, then deleted 30
+days later. Only what starts and stops it differs (§10.6). The one exception is a Webtrition product with edits, kept 366 days.
 
 - **Edits keep it longer.** A product counts as `customized` when it has any override that applies at
   the store: a `product_values` row at the store, its company or its concept, on the product or any
@@ -2121,17 +2144,15 @@ any active or upcoming template at the store contains it.
   ETL sees it again (`upsert-from-source` finds it by `company, mrn, portion`), the store's row goes
   back to `active` with
   every past edit in place. After a purge it's a new projection: new WAND id, no past edits.
-- **Never archived while scheduled ahead:** a scheduled item in the Default Week, today or a future day
-  keeps it `active` (the UI shows it as needing attention instead, since its template has ended).
-  **Never purged while referenced:** a kept week, a variant day link or a `shown_menus` row inside its
+- **Never archived while in use** (§10.6): on a retail label, a sign, the Default Week, today or a future day
+  keeps it `active`, with no clock (the UI shows it as needing attention instead, since its template has ended).
+  **Never purged while referenced or on the menu:** an active or upcoming template, a kept week, a variant day link or a `shown_menus` row inside its
   retention postpones the purge. The job skips and logs any it finds.
-- **Custom and retail products** have no source that stops serving them, so their clock is use: they're
-  archived after **90 days unused**, or by hand, and purged by the same rule (90 days, or 366 with
-  edits). **Used** = on a target (a scheduled item in the Default Week or any kept week, a retail label, a
-  signage zone), or created or edited; `last_used` is the latest of those dates. A retail product still
-  in the POS catalog is archived the same way; its link and mapping stay and harvesting continues. They
-  come back only by hand (Restore, or adding one from search restores it first). A POS dropping an item
-  still only sets `gone_at` (F3).
+- **What stops the 7 days:** using it, or a new template that contains it. **Keep longer** starts them again, as often as someone
+  chooses it (D164). There's no approval to ask for. Restoring an archived one starts them too.
+- **Its details stop updating when its menu ends:** allergens, nutrition and price. It says "Not updated since {date}" wherever
+  it's edited or picked, for as long as it's kept.
+- **Products made in WAND** (custom and retail) have no menu that ends. §10.6 has their rules.
 - **Purge, per store:** the store's `location_products` and `location_product_variants` rows and its
   store-level `product_values`. **Company-wide:** when no store has the product any more and no concept
   or company scheduled item references it, the `products` row, its variants, links, harvested values and
@@ -2139,11 +2160,72 @@ any active or upcoming template at the store contains it.
 - `products.status = 'archived'` when every store that has the product has archived it; `retired` stays
   a by-hand state.
 - A product dropped from a menu that is still running stays active until that menu ends (§5.8, D88).
-- The day counts (90 / 366) are platform constants for now, not a setting (Proposed — confirm, P12).
+- The day counts here and in §10.6 are platform constants for now, not a setting (Proposed — confirm, P12, P14).
 - If the templates check can't run (source down), nothing changes state: products are only archived
   after a successful check.
 - Why: without it a store's product set only grows with every menu template, and so does every list,
   search and UI payload built on it.
+
+### 10.6 Products made in WAND: approval, use and archiving
+
+A store can make a custom product and use it at once. Studio reviews it afterwards, so nobody waits at the counter, and
+products nobody wants don't pile up (D159).
+
+**Approval and archiving are separate.** `products.review` says what Studio decided. `location_products.status` says whether a
+store still has it.
+
+| Product | Archived by itself | Deleted after archiving |
+|---|---|---|
+| Custom from Operator Hub, **waiting** | After **7 days** not in use | 30 days |
+| Custom, **declined** | As soon as it's not in use | 30 days |
+| Custom, **approved** or made in Studio | Never. By hand only | 30 days, once Studio archives it |
+| Retail (made at the concept) | Never. By hand only | 30 days, once it's archived there |
+| Webtrition | **7 days** after its last menu ends, when not in use (§10.5) | 30 days, or 366 with edits |
+
+**In use (D160)** means on a retail label, on a sign, in the Default Week, or scheduled today or later. A past week doesn't
+count. A product in use is never archived by itself.
+
+**The 7 days (D161, D167)** are the same clock as in §10.5 (`archive_on`), and the product says **Archiving soon** the whole time.
+
+| | Custom, waiting | Webtrition |
+|---|---|---|
+| Starts | It's made, or removed from its last label, sign or schedule | Its last menu ends, or it's removed from its last label, sign or schedule after that |
+| Stops | It's used, or Studio approves it | It's used, or a new menu contains it |
+| Starts again | The request is resent, or **Keep longer** | **Keep longer** |
+
+Studio sees how many times a product was requested and kept.
+
+**What Studio can do with a waiting product**
+
+- **Approve (D162),** with any edits first. The person picks where it goes: the store that made it, chosen stores, or all of
+  the company's stores (`all_stores`). The stores can be changed later, so this is also how a store's idea is shared.
+- **Decline,** with a reason the store sees. It stays where it's already in use, can't be added anywhere else, and is archived
+  once it's removed. The store can change it and resend the request.
+- **Use an existing product instead (D165).** For a duplicate: the existing product takes its place on that store's labels, signs and
+  schedules, and the duplicate is archived. The person first sees where the two differ (price, allergens, name). The store's
+  price is kept as its own unless they choose otherwise.
+- **Archive now (D163),** even while it's in use. The person first sees every label, sign and day that would lose it, at which
+  stores, and picks **now** or **after today** (the default). It's removed from those places, and the stores are told who did it
+  and why. This works for any product made in WAND, not only waiting ones.
+
+**Names.** Two stores can each have their own "Soup of the day". One store can't have two custom products with the same name.
+Offering a product at more stores is refused where that name is taken, and offers the existing product instead.
+
+**Reviewed in order of risk.** Waiting products that are already in use come first, because their allergens were typed by hand and
+people can see them. Then those closest to being archived.
+
+**Coming back.**
+- A store can restore a waiting product: it waits again, with 7 new days.
+- Restoring one that Studio declined or archived sends a new request, and it can't be used until Studio approves it.
+- A store can archive an approved product for itself. That hides it there, with no delete date, and it can restore it at any time.
+
+**Last used (D164).** Every product keeps the last day it was in use at each store, Webtrition products included. Studio shows the
+latest across stores and how many stores use it now, and can filter to **Never used** or **Not used in 90 days** to clean up. Waiting
+products are in that list too. It isn't "last seen", which is when Webtrition last served the item.
+
+**How it runs.** Once a day, in the store's own time zone, after that day's menu check. The check for use and the archiving
+are one step, so a product added to a label at that moment is kept. Deleting follows §10.5: anything a kept week or a
+`shown_menus` row still refers to waits until those are gone (up to 8 weeks), and its delete date says so.
 
 ## 11. Logic flows
 
@@ -2172,7 +2254,7 @@ Runs when a site is switched on (§5.8), and again whenever a new menu template 
    A template no longer listed as active → set `active = false`, `ended_at` = today.
 3. The seed (F1) runs for that template only.
 4. **On the menu (§10.5):** after a successful check, products in no active or upcoming template at
-   the store are archived at once (unless scheduled ahead), with `purge_after` set by `customized`;
+   the store start their 7 days (`archive_on`, §10.5), unless in use. The daily job archives them, with `purge_after` set by `customized`;
    archived products a template contains go back to `active`.
 
 ### F2 · Validate here and now (ongoing, per policy)
@@ -2208,8 +2290,8 @@ Runs when a site is switched on (§5.8), and again whenever a new menu template 
 - **Force fresh:** check the menu list (F1b), then queue a `force` job. If the policy allows it (`force_allowed`, quota, min interval),
   it runs first and the caller waits for it. If not, the job is `refused` and the caller gets `limited`
   with `last_ok_at` and `next_allowed_at`.
-- A projection is archived as soon as no active or upcoming menu template at the store contains it
-  (F1b), never while scheduled ahead (§10.5).
+- A projection is archived 7 days after no active or upcoming menu template at the store contains it
+  (F1b), never while in use (§10.5).
 
 ### F3 · Pull a POS (ongoing)
 
@@ -2224,7 +2306,7 @@ Runs when a site is switched on (§5.8), and again whenever a new menu template 
    in the **staging catalog**. A POS pull never creates a projection (§7.9).
 5. **Changed:** update `product_source_values` for linked items (price, out_of_stock…).
 6. **Gone:** set `gone_at`. The projection and its link stay. Retail projections never go off the
-   menu or get archived because a POS dropped them; they're archived after 90 days unused (§10.5).
+   menu or get archived because a POS dropped them; only by hand (§10.6).
 7. Rebuild affected `location_products` and emit `product.changed`. A projection linked to a
    size gets `family_key` = the parent item id.
 
@@ -2340,8 +2422,9 @@ Runs when a site is switched on (§5.8), and again whenever a new menu template 
   weekdays and meal periods as a hint, never as a menu.
 - **Retail:** always a projection from the product database. POS items are mapped to projections, never
   placed directly.
-- **Custom quick add:** name check (unique `name_key` within the owner), chips from `catalog_terms`,
-  creates a company projection with no source.
+- **Custom quick add:** name check (no second custom product with that `name_key` at the store, §10.6), chips from
+  `catalog_terms`, creates a company projection with no source. Made in Operator Hub, it's at that store only, usable at once, and
+  `waiting` for approval in Studio.
 - Once a day has been shown, a new item goes to the end (F10).
 
 ### F9 · A product changes
@@ -2375,7 +2458,7 @@ policy's limits). Changed values flow through F9.
   this week and next (§5.8). No nightly re-seed.
 - **Saturday night rollover:** next week becomes this week; load the new next week.
 - **Retention:** as listed in §10: drop expired date partitions, delete past-window cache days, delete
-  weeks older than 8 weeks (scheduled items cascade; links drop with their date partitions). Products are archived and purged per §10.5;
+  weeks older than 8 weeks (scheduled items cascade; links drop with their date partitions). Products are archived and purged per §10.5 and §10.6;
   retired by hand.
 
 ### F12 · Deliver changes to endpoints
@@ -2440,7 +2523,13 @@ policy's limits). Changed values flow through F9.
 | `POST /products` · `PATCH /products/{id}/values?level=` | UI | Custom items, overrides at a level |
 | `POST /products/{id}/links` · `DELETE /products/{id}/links/{linkId}` | UI, ETL | Link, relink, change priority |
 | `POST /products/{id}/refresh` | UI, admin | Update one projection from its sources now (F9b) |
-| `POST /stores/{id}/products/archive {productIds}` · `POST /stores/{id}/products/restore {productIds}` | UI | Archive now / Restore (§10.5); refuses scheduled products and lists them |
+| `POST /stores/{id}/products/archive {productIds}` · `POST /stores/{id}/products/restore {productIds}` | UI | Archive now / Restore (§10.5, §10.6); refuses products in use and lists where |
+| `POST /stores/{id}/products/{productId}/keep` | UI | Keep longer: 7 days from today, for a product that's Archiving soon (§10.5, §10.6). Refused for others |
+| `GET /companies/{id}/products?review&unused` | Studio | Products to review, in-use ones first, or not used for that many days; with last used and the stores using them now |
+| `POST /products/{id}/request` | UI | Send, or send again, for approval |
+| `POST /products/{id}/approve {stores \| all}` · `POST /products/{id}/decline {reason}` | Studio | Decide on a waiting product (§10.6) |
+| `POST /products/{id}/replace {with, keepPrice}` | Studio | Use an existing product instead, at the store that made this one |
+| `GET /products/{id}/uses` · `POST /products/{id}/archive {from: now \| tomorrow, reason}` | Studio | Where it's in use; archive it everywhere, even in use. Only for products made in WAND |
 | `GET /stores/{id}/catalog?source&unmapped` | UI | Staging catalog at a location (often the lab store) |
 | `POST /concepts/{id}/maps` | Brand manager; a location when allowed | Map POS items to concept projections; covers every store on that POS |
 | `POST /concepts/{id}/products/from-catalog` | Brand manager; a location when allowed | Make a brand item from a staging catalog item |
@@ -2642,8 +2731,8 @@ unpredictable ends the pattern.
 | Role | Scope | Can |
 |---|---|---|
 | Brand manager | Concept (or above) | Create and edit retail products, map POS items, set concept settings; edit or add item templates (§7.8); edit at concept level |
-| Company admin | Company | Edit Webtrition and custom products at company level, translations, store settings |
-| Store manager | Store | Schedules, Default Week, store-level overrides; brand edits / brand items only when the concept allows |
+| Company admin | Company | Edit Webtrition and custom products at company level, translations, store settings; approve, decline and archive custom products (§10.6) |
+| Store manager | Store | Schedules, Default Week, store-level overrides; make custom products and send them for approval (§10.6); brand edits / brand items only when the concept allows |
 | Viewer | Store or company | Read only |
 
 The nearest level's value is used, and an edit higher up keeps it (D115). The role check decides who may edit at each level.
@@ -2882,16 +2971,28 @@ items are matched on their entries, as Webtrition items are.
 
 ### 15.7 Archived products
 
-- When a menu template ends, Products says so once: "Menu template {name} ended · 312 products archived ·
-  View archived", with the policy in one line ("Products no longer on any menu are archived. Archived
-  products come back if a new menu serves them. They're deleted after 90 days, or after a year if
-  they have edits.").
+- When a menu template ends, Products says so once: "Menu template {name} ended · 312 products archiving soon ·
+  View them", with the policy in one line ("Products no longer on any menu are archived after 7 days. They
+  come back if a new menu serves them. They're deleted 30 days later, or after a year if they have edits.").
 - An **Archived** view lists archived products with **Restore**, an "Has edits" marker, and "Deletes on
   {date}".
-- Products still scheduled ahead aren't archived; they're listed as needing attention ("Its menu has
+- Products still in use aren't archived; they're listed as needing attention ("Its menu has
   ended").
-- **Archive now** (by hand) confirms first (the count, and the scheduled ones that stay), then archives.
+- **Archive now** (by hand) confirms first (the count, and the ones in use that stay), then archives. Only Studio can archive a
+  product that's in use, and only one made in WAND (§10.6).
+- **Archiving soon** lists every product in its 7 days, soonest first, with the day it will be archived. The same tag is on the
+  product everywhere it's listed. Actions: Add to a label, Keep 7 more days and, for a custom product, Resend request.
 - On screen the word is "Archived", never "stale" (`stale` is a freshness state, §5.3).
+
+### 15.8 Approving custom products (Studio)
+
+- A custom product shows **Waiting for approval**, **Approved** or **Declined** in both apps. In Operator Hub that never stops a
+  waiting product from being used.
+- Studio's Products page has **To review**, with a count. Each row shows the store, who made it and when, where it's in use, its
+  allergens, and when it will be archived. In-use products are first and marked.
+- Allergens typed by hand say so ("Entered by {name}, not reviewed") until the product is approved.
+- The review offers Approve, Decline, Use an existing product, and Archive now. Products with a similar name are shown beside it.
+- The store sees the answer on the product and in its notices, with the reason when it's declined.
 
 ## 16. Requirements
 
@@ -2960,8 +3061,8 @@ required for the phase named in §17.
 | R-PD-2 | A higher-level edit keeps values applied below it; replacing them is a separate choice | A store has its own name and the company edits the name: the store's stays, other stores change. Replace local values: the store's changes too, and its old name is in the history | §6.3, F9, D115 |
 | R-PD-3 | Retail projections are concept-owned; Webtrition and custom company-owned | Ownership checks in §7.2 hold | D22 |
 | R-PD-4 | POS mapping once per concept covers every store on that POS | Map at the lab store; every store links | F4, D19, D21 |
-| R-PD-5 | Per store: archived as soon as no active or upcoming menu template contains it, or by hand; back to active when a template contains it again; never while scheduled ahead; custom and retail archived after 90 days unused, restored by hand | When a template ends, its products in no other active or upcoming template are gone from lists and quick add after that day's check; a new template with one brings it back with its edits. A custom item on no target for 90 days is archived | §10.5, F1b, D68, D69 |
-| R-PD-9 | Archived products are purged 90 days after archiving, or 366 days if customized, per store, then company-wide when no store has them | An unedited product archived 90 days ago is deleted; one with a company translation is kept until day 366; one still referenced is skipped and logged | §10.5, D68 |
+| R-PD-5 | Webtrition products, per store: archived 7 days after no active or upcoming menu template contains them, or by hand; back to active when a template contains them again; never while in use | When a template ends, its products in no other active or upcoming template say Archiving soon that day and are gone from lists and quick add 7 days later; a new template with one, before or after that, brings it back with its edits | §10.5, F1b, D69, D167 |
+| R-PD-9 | Archived products are purged 30 days after archiving, or 366 days for Webtrition products with edits. Per store, then company-wide when no store has them | An unedited product, Webtrition or custom, is deleted on day 30; a Webtrition one with a company translation is kept until day 366; one still referenced or on a menu is skipped and logged | §10.5, §10.6, D159, D167 |
 | R-PD-10 | Items match across menus by product and by station and daypart name | Replace a menu with a copy that has new station IDs: scheduled items stay `linked` and keep their local prices | §6.1, D91 |
 | R-PD-11 | Allergens shown follow the store's list, in alphabetical order, at-risk ones included | "Milk, Gluten, Soy*, Mustard" shows "Milk, Soybeans" in the US and "Milk, Mustard, Soybeans" in Canada | §7.7, D93, D94 |
 | R-PD-12 | Blocked or missing allergen data is never shown as none | An item with "Ask Us" shows that text. Lettuce, with ingredients and no allergen text, lists none. An item with neither shows as unknown | §7.7, D95, D158 |
@@ -2989,6 +3090,14 @@ required for the phase named in §17.
 | R-PD-34 | Each effect gives the right price | Base $5.00: add $1.50 gives $6.50, subtract $0.50 gives $4.50, replace with $5.50 gives $5.50, none gives $5.00. A required 1 egg $4.50 or 2 eggs $5.50 with no base shows $4.50 to $5.50 | §7.10, D152 |
 | R-PD-35 | Turning an option on changes only the targets that use options | Turn on Texas size: a sign with `options` gets it, a label without keeps the same hash | §7.10, D154, D155 |
 | R-PD-36 | A store turns options on and off for itself | The owner has Texas size off. Store A turns it on: only A's menus show it. The owner changes it for everyone: A keeps its own until it reverts. Lock the group: A's change is refused, in the UI and the API | §7.10, D157 |
+| R-PD-37 | A waiting custom product is usable at once and archived after 7 days not in use | Make one and use it nowhere: archived on day 7, deleted 30 days later. Put one on a label for a month: it stays. Remove it: archived 7 days after that | §10.6, D159–D161 |
+| R-PD-38 | Resending or Keep longer restarts the 7 days | On day 6, resend: archived on day 13, and Studio shows two requests | §10.6, D161 |
+| R-PD-39 | Approved products and those made in Studio are never archived by themselves | Neither is used for a year: both are still active, listed under Not used in 90 days | §10.6, D159, D164 |
+| R-PD-40 | Approving decides which stores have it, and Studio's edits reach the store that made it | Store A makes a soup. Studio renames it and approves it for A and B: both show the new name. A then sets its own price: a company price change reaches B, not A | §6.3, §10.6, D162, D166 |
+| R-PD-41 | Only Studio archives a product in use, after seeing where | It's on two labels: a store's archive is refused and names them. Studio archives after today: both labels keep it today and lose it tomorrow, and the store is told why | §10.6, D163 |
+| R-PD-42 | A duplicate can be replaced by an existing product | Replace it: its labels and schedules show the existing one, at the store's own price, and the duplicate is archived | §10.6, D165 |
+| R-PD-43 | Names are unique per store, not per company | Two stores each make "Soup of the day": both work. Approve one for all stores: refused at the other, with the existing one offered | §10.6, D162 |
+| R-PD-44 | Keep longer and use work the same for Webtrition and custom | A menu ends. On day 6 keep one of its products: archived on day 13. Put another on a label on day 3 and remove it a month later: archived 7 days after that. Both say "Not updated since" the menu's last day | §10.5, §10.6, D164, D167 |
 | R-SCH-17 | A location group shows the menus scheduled for that day and daypart | Burgers Monday, Panini Tuesday at one location group: its screens change menu, and the drive-thru's hours don't affect the dining room | §6.4, D121 |
 | R-SCH-18 | A Webtrition item follows the same schedule wherever it's placed; a custom item follows nothing | An All Day item on Breakfast and Lunch pages shows on both on All Day's days; off on one leaves the other. A custom item has only On and Off | §4.9, D126 |
 | R-PD-6 | Name check before creating by hand | A duplicate custom name is refused | §7.2 |
@@ -3054,7 +3163,7 @@ required for the phase named in §17.
 | R-UI-5 | Refresh now respects policy and shows `limited` | Matches §15.4 | §15.4 |
 | R-UI-6 | Past weeks are read only and shown as sent | Editing controls are absent on past days | §15.1 |
 | R-UI-7 | Retail mapping and device status screens per §15.5 | Matches §15.5 | §15.5 |
-| R-UI-11 | Template-ended notice, Archived view with Has edits and delete dates, Archive now per §15.7 | Matches §15.7 | §15.7, D68 |
+| R-UI-11 | Template-ended notice, Archived view with Has edits and delete dates, Archiving soon, Archive now per §15.7 | Matches §15.7. Both kinds of product are listed for the whole 7 days, with the same tag and day | §15.7, D68, D161, D167 |
 | R-UI-12 | Following and All pages per §4.9 and §15.3 | A Lunch-only product added in All pages to a label with Breakfast, Lunch, Dinner pages is on all three, tagged "Follows Lunch" on Breakfast and Dinner, showing on Lunch's days; a product with one station there is added without a question; a custom product goes on every page of its dayparts (all by default) | §4.9, §15.3, D70–D72 |
 | R-UI-13 | The product lists where it's used and can remove it | An item on three labels: the product lists all three with pages and days; removing two leaves the third, and both labels update | §4.9, D127 |
 | R-UI-14 | Custom items work with the pick list's filters | A new custom item is listed on every daypart and day; set to Lunch, Mon–Fri it's listed there only, search finds it from Breakfast, and Add anyway works on Saturday. The list opens with station on All; picking Outdoor hides it, and shows it once it has an Outdoor row. Changing its days leaves labels it's on alone | §15.3, D128, D132 |
@@ -3063,6 +3172,7 @@ required for the phase named in §17.
 | R-UI-17 | A custom item at its own section | Add Outdoor at $3.50: an Outdoor label shows $3.50, others the item's price. Give Outdoor Lunch $4.00: only Lunch there changes. Remove Outdoor and add it again: both prices are back. A menu without Outdoor leaves the row alone. Change Any section to Outdoor: it's the only row, with the same dayparts and days | §15.3, D129, D132, D135 |
 | R-UI-18 | Price at the top only when it's common | Chicken at $9.99 and $10.49: the top shows the range, view only, and links to Served at. Set the second to $9.99: the top is editable, and $9.50 there changes both. A custom item with its own Breakfast price shows "Differs by daypart" | §15.3, D136 |
 | R-UI-19 | One Edit, one Save | Pick the second station and tap Edit: the page opens at Served at with it highlighted. Change its price, tap Done, then Cancel: nothing changed. Do it again with a new name and Save: both are saved. Webtrition and custom items have the same single Edit button | §15.3, D137 |
+| R-UI-21 | Studio reviews custom products per §15.8 | Three are waiting, one of them on a label: it's first and marked, and its allergens say they aren't reviewed. Decline it with a reason: the store sees the reason, the label keeps it, and it can't be added to another | §15.8, §10.6, D159, D162 |
 | R-UI-20 | A company price follows inheritance | Company sets $9.50 on an item Webtrition sends at $9.99, $10.49 and $0.00. All three stations show $9.50. A store that applied $11.00 at one station keeps it there; revert it and it shows $9.50. The company's price field says the price comes from Webtrition | §6.3, D138 |
 
 ## 17. Build plan
@@ -3076,7 +3186,7 @@ Each phase is reviewed before the next starts.
 | **2. ETL Webtrition** (R-INF-2, R-INF-3, R-ETL-1–7, R-ETL-9, R-ETL-11–22) | `populate-menu-data` becomes the ETL: `seed` (F1), new template detection (F1b), sync policies, scheduler, queue and rate limiter, validate here and now (F2), cached / uncached / forced (F2b), `source-menu`, `validate` | First a small proof: one function, one lab day, one table, showing that Compass accepts calls from Supabase and a large day fits its limits. Then: one site switched on from Admin's list and seeded for one cycle; today re-validated every 15 min; a forced refresh and an uncached future week both work; projections in `location_products` |
 | **3. Product DB API** (R-PD-1–3, R-PD-5–7) | RPC functions for §12.1 (search, upsert-from-source, overrides, links); `product.changed` via `pg_notify` | Search returns available and unavailable items; an override shows up in `location_products` |
 | **4. Scheduling core** (R-SCH-*, R-API-1–4, R-API-7, R-INF-5–7) | Targets, Default Week, weeks, scheduled items, `variant_day_links`, `shown_menus`; F5–F7, F10, F12, F13; `resolved_menus`, change feed, `GET /menus` with ETag; retention job (§10) | Existing demo schedules migrated and resolving the same as today's UI; a future-week scheduled item goes `planned` → `linked`; a source change during the day shows in the change feed |
-| **5. UI switch-over** (R-UI-1–6) | UI reads and writes through scheduling and product functions; week resolution moved out of `src/lib/weekSchedule.ts` / `deviceWeekProjection.ts` | Smart Labels and Products work on the new tables; old tables dropped |
+| **5. UI switch-over** (R-UI-1–6, R-UI-11, R-UI-21, R-PD-37–44) | UI reads and writes through scheduling and product functions; approval, archiving soon and last used, which need schedules to know what's in use; week resolution moved out of `src/lib/weekSchedule.ts` / `deviceWeekProjection.ts` | Smart Labels and Products work on the new tables; old tables dropped |
 | **6. Retail** (R-ETL-8, R-ETL-10, R-PD-4, R-UI-7) | `store_sources`, staging catalog, concept maps, items made at the concept (F3, F4), category autofill | Items made at a test concept and linked to a lab store's POS catalog; a retail sign is filled by hand, and another by category |
 | **7. Signage zones and offline** (R-API-5, R-API-6) | `menu_targets.kind = 'zone'` with reported capacity and overflow; offline packages (F14) and device reports (F15) | A zone resolves a category menu; an offline device applies its package for a week without connection |
 | **8. Production hardening** (R-SEC-*, R-NFR-1, R-OBS-1, R-API-8, R-INF-8, R-INF-9, R-DB-6, R-DB-8) | Authentication, row-level security, rate limits, monitoring and alerts, load test at §10.4 sizing | §14.1 targets met; alerts fire in tests |
@@ -3090,6 +3200,7 @@ switched on. It differs from the full design on purpose:
 | `product_links` between products and sources | None (D142) | A Webtrition product is its recipe number and portion. Links matter when a POS item can feed a product |
 | Resolved values per store in `location_products` | Which products a store has, without values (D143) | With no edits yet, they would only repeat Webtrition's |
 | Job queue, weekly date partitions | Neither (D143) | One store loads one day at a time |
+| 7 days of Archiving soon, deleted after 30 or 366 days (§10.5) | Archived the day its menu ends, deleted after 90 or 366 days | Built before D167. To be changed to match |
 | Validation runs in store hours plus lead time | 5 AM to 10 PM in the store's own time zone, changeable per store (D148) | Webtrition sends no hours, and most stores only have WAND's default "Closed" times |
 | Shared part groups (§7.10) | A Webtrition combo is one item, with its parts in a simple list (`product_parts`) | Groups are for options, which come with the first POS |
 
@@ -3173,8 +3284,8 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D65 | Other sources follow the same rule where possible: a POS item with size modifiers becomes one projection per size (`item\|modifier`), grouped by `family_key`. Done in ETL processing, not the UI | 11-25 |
 | D66 | A scheduled item (called a placement before v2.7) is one variant on one daypart page on **one day**: adding on a day creates that day only, Every day creates seven. Day states are `auto`, `on` and `hidden` (autofill only); turning a day off deletes that day's item. Replaces the weekly row with `on_mask` / `off_mask` | 11-26 |
 | D67 | The match to a source menu item is stored once per variant and date (`variant_day_links`), shared by every scheduled item with that variant that day; Default Week items find it by their variant and the actual date. Replaces per-item `variant_day_links` | 11-26 |
-| D68 | Products no longer on the menu, per store: archived at once per D69 (soft delete, edits kept, comes back when a template has it), or by hand; purged 90 days after archiving, or a year and a day if it has edits. Never archived while scheduled ahead. Custom and retail products are archived after 90 days unused (not on any target, not created or edited) and restored by hand; same purge. Supersedes D16 | 12-03 |
-| D69 | Whether a Webtrition product is on the menu at a store is decided by the store's menu templates (menu list check, F1b) and what each template contains (`template_products`), not by days unseen. A product in no active or upcoming template is archived at once; there's no Not on the menu step. Replaces the 28-day rule in v2.8 | 12-18 |
+| D68 | Products no longer on the menu, per store: archived at once per D69 (soft delete, edits kept, comes back when a template has it), or by hand; purged 90 days after archiving, or a year and a day if it has edits. Never archived while in use (D160). (Its rule for custom and retail products is replaced by D159; the timing by D167.) Supersedes D16 | 12-03 |
+| D69 | Whether a Webtrition product is on the menu at a store is decided by the store's menu templates (menu list check, F1b) and what each template contains (`template_products`), not by days unseen. ~~A product in no active or upcoming template is archived at once; there's no Not on the menu step~~ (replaced by D167). Replaces the 28-day rule in v2.8 | 12-18 |
 | D70 | A scheduled item follows a daypart's days: the page's when it serves the product, else the product's own (stored in `follows_meal_period_id`, or worked out when read for items without one). All pages adds to every page, as Every day adds to every day | 12-23 |
 | D71 | A single serving location is never asked: one station in the daypart (the page's or the followed one) is chosen (`inferred`), from any daypart. Replaces "nothing is assumed" for items from another daypart (F8 rule 2) | 12-23 |
 | D72 | Webtrition products' dayparts come from their schedule and aren't set in WAND. (Its other part, no daypart setting on custom products, is superseded by D128) | 12-23 |
@@ -3264,6 +3375,15 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D156 | An option is an item of its own kind, so prices per store, translations, out of stock and source links work without anything new. It can't be scheduled | 12-25 |
 | D157 | A company or store can turn options on and off for itself, as a local change that can be reverted. The owner can lock a group | 12-25 |
 | D158 | No allergen text means no allergens, unless the item has no ingredients either: then it's unknown. Replaces part of D95 | 12-25 |
+| D159 | A custom product made in Operator Hub is usable at once and goes to Studio for approval. Not approved and not in use for 7 days: archived, then deleted after 30 more. Approved products, and those made in Studio, stay until someone removes them. Replaces the custom and retail part of D68 | 12-25 |
+| D160 | In use = on a retail label, a sign, the Default Week, or scheduled today or later. A product in use is never archived by itself | 12-25 |
+| D161 | The 7 days start again when a product stops being in use, when the request is sent again, and with Keep longer | 12-25 |
+| D162 | Approval picks the stores: the one that made it, chosen ones, or all. Custom names are unique per store, not per company | 12-25 |
+| D163 | Studio can archive a product that's in use, after seeing where, now or after today. Stores can't | 12-25 |
+| D164 | Every product shows when it was last used, so unused ones can be cleaned up. A Webtrition product whose menu ended can only be kept by using it or by Keep longer | 12-25 |
+| D165 | A duplicate can be replaced by an existing product, which takes its places on labels and schedules | 12-25 |
+| D166 | Values typed when an item is made belong to the item, so later edits in Studio reach the store that made it | 12-25 |
+| D167 | One clock for custom and Webtrition products: 7 days of Archiving soon, archived, deleted 30 days later. Webtrition products with edits are kept 366 days, so a seasonal menu can bring them back. Replaces the timing in D68 and D69 | 12-25 |
 
 ## 19. Open items and proposed decisions
 
@@ -3283,8 +3403,9 @@ build to the proposal until they're confirmed or changed.
 | P9 | Offline package horizon | 8 weeks of exceptions | F14 |
 | P10 | Wait before an uncached request falls back | ~5 s | F2b |
 | P11 | Each source's real limits for its first policy | Confirm PAR's daily sync time and other POS rates in phase 2 | §5.2 |
-| P12 | How long archived products are kept | 90 days; 366 days (a year and a day) if they have edits, so an annual or seasonal menu can recall them | §10.5, D68 |
+| P12 | How long archived products are kept | 30 days; 366 days (a year and a day) for Webtrition products with edits, so an annual or seasonal menu can recall them | §10.5, D167 |
 | P13 | Should labels using a brand or station ever fill automatically, and by what rules (which items deserve a label, which label gets which)? | Open, being thought through. Until then a person chooses (D106) | §4.10 |
+| P14 | How long Archiving soon lasts | 7 days for custom and Webtrition alike; Keep longer starts them again | §10.5, §10.6 |
 
 ## Change log
 
@@ -3298,6 +3419,7 @@ build to the proposal until they're confirmed or changed.
 | 2.20 | 2026-12-25 | How daily checks find new items without reading everything in full (§5.8, D147), and when the first build updates a store (§17, D148); R-ETL-21 |
 | 2.21 | 2026-12-25 | Combos and options (new §7.10): parts in groups, price rules, calories and allergens from the parts, and cues for designs (§6.1, §7.2, F3, F6, §12.4); `part_groups`, `part_group_items`, `option_shown`, `product_part_groups`, `product_price_rules`, `products.combo_key`, kind `option`; D149–D157; P14 closed; R-ETL-22, R-PD-30–36 |
 | 2.22 | 2026-12-25 | No allergen text means none, not unknown (§7.7, §7.10, D158); R-PD-12, R-PD-32; combos in the first import build (§17) |
+| 2.23 | 2026-12-25 | Approval and archiving of custom products (new §10.6, §15.8): usable at once, reviewed in Studio; approved and Studio-made products stay until removed. One clock for custom and Webtrition: 7 days of Archiving soon, archived, deleted 30 days later, or 366 for Webtrition products with edits (§10.5, §15.7). Keep longer and Last used. `products.review`, `all_stores`, `made_at_store`, `location_products.archive_on`; D159–D167; R-PD-5, R-PD-9, R-PD-37–44, R-UI-11, R-UI-21; P12, P14 |
 | 2.15 | 2026-12-24 | Two ways items are made (new §7.9): imported from stores with translations shared through the company, or made at the concept and only linked. Bulk POS import removed (F3, F4, `concept_source_rules`, `create_mode` `seed`); `editable_below`, `product_values.origins`; D18 superseded. Location groups, menus, positions and categories kept apart, Served at for every kind of item (new §6.4: `location_groups`, `menus`, `menu_positions`, `menu_position_rules`, `location_group_menus`), label description; categories never required (D7 superseded); items follow a schedule only when another system made it, and the product shows and can remove where it's used (§4.9); custom items have editable dayparts and days, all by default (§15.3, `offered_dayparts`, `offered_days`; part of D72 superseded); D116–D128; R-PD-23–29, R-SCH-17–18 |
 | 2.14 | 2026-12-24 | Guiding principle in §1; brands from Studio (new §6.2, `store_place_brands`); labels and zones can follow a brand or station, which suggests items for a person to choose (new §4.10); `items[].brand` in the menu response; attributes, item templates, source maps and per-item source changes (new §7.8, F6 value order); one inheritance rule, and higher-level edits keep local values (new §6.3, D4 superseded); D101–D115, P13; R-PD-14–22, R-SCH-15–16 |
 | 2.13 | 2026-12-24 | Matching across menus by product and variant, with stations and dayparts compared by name (new §6.1: `menu_places`, `menu_place_names`, `source_place_ids`); Compass direct for everything; no assumed menu schedule; product fields (§7.6) and allergens (§7.7, `store_allergen_rules`); D89–D100; R-PD-10–13 |
