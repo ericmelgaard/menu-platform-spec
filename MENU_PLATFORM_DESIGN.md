@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | **Proposed — awaiting approval.** No build work starts until this is approved. |
-| **Version** | 2.20 · 2026-12-25 |
+| **Version** | 2.21 · 2026-12-25 |
 | **Owner** | Eric Melgaard |
 | **Scope** | Three connected systems behind Operator Hub menus: the **product database** (what an item is), the **ETL server** (every call to Webtrition and POS sources) and **scheduling + validation** (where and when an item shows on smart labels and signage menu zones). Infrastructure, SQL tables, logic, APIs, security, service levels, UI representation and requirements for all three. |
 | **Source of truth** | This file: `MENU_PLATFORM_DESIGN.md` in the public repo [`ericmelgaard/menu-platform-spec`](https://github.com/ericmelgaard/menu-platform-spec). Rendered at https://ericmelgaard.github.io/menu-platform-spec/ (rebuilt on every push). Any rendered page is a copy of it. Change this file first, add a row to the change log, then rebuild. |
@@ -43,6 +43,7 @@ questions from it directly.
 | How do brands (micro concepts) fit in, and how does a label or sign take suggestions from one? | §6.2 Brands, §4.10 Suggestions from a brand or station |
 | How do source fields become WAND attributes, and what is an item template? Which source controls the price? | §7.8 Attributes, templates and mapping |
 | How does an item become a WAND item: imported from a store, or made by the brand? Where do translations go? | §7.9 Two ways items are made |
+| How do combos, sizes, flavors, add-ons and other modifiers work? How is their price worked out? | §7.10 Combos and options |
 | How do physical places, menus, positions on a menu and meal stations relate? Where can an item's name or price differ? | §6.4 Places, menus and positions |
 | What does a device or partner receive? | §12.4 Menu response, §12.5 Offline package, §12.6 Errors and limits |
 | How does a specific behavior work? | §11 Logic flows (`F1`–`F15`) |
@@ -50,7 +51,7 @@ questions from it directly.
 | What must the UI show? | §15 UI representation, requirements `R-UI-*` |
 | What is the testable list of requirements? | §16 Requirements (every one traces to a section) |
 | In what order do we build, and how do we know a phase is done? | §17 Build plan |
-| Why was a choice made? | §18 Decisions (`D1`–`D138`) |
+| Why was a choice made? | §18 Decisions (`D1`–`D157`) |
 | What is still undecided? | §19 Open items and proposed decisions |
 
 **Instructions for AI agents using this document**
@@ -774,6 +775,8 @@ apart from Supabase-only features (Cron, Queues, Realtime), so only those parts 
 | **Link** | A projection's connection to a source item, in priority order (1 = primary). |
 | **Attribute** | A standard WAND value name, such as `calories`, whatever each source calls it (§7.8). |
 | **Item template** | Which attributes a kind of item has, and how they are displayed (§7.8). |
+| **Combo** | An item whose parts are all included, such as a salad with its dressing (§7.10) |
+| **Option** | A part someone chooses, or that can be added or left out: a size, a flavor, bacon. A POS calls it a modifier (§7.10) |
 | **Attribute map** | Per source type: which source field fills which WAND attribute. Changing POS means using another map, not changing products. |
 | **Location products** | A store's full, resolved product set. Always available. |
 | **Target** | Something that shows a menu: a smart label or a signage menu zone. |
@@ -795,6 +798,7 @@ apart from Supabase-only features (Cron, Queues, Realtime), so only those parts 
 |---|---|---|
 | Webtrition menu item (one day) | Webtrition `id`, unique per date × meal period × station | Validation cache only |
 | Webtrition projection | `(company, mrn, portion)`: each portion is its own product; portions of one MRN share a `family_key` | Product database (`products`) |
+| Webtrition combo | Its name together with its parts (`combo_key`), because Webtrition gives a combo no recipe number | Product database (`products`) |
 | Webtrition variant | `(product, station, daypart)`: the product at one meal station in one daypart (Webtrition meal period); station and daypart always go together | Product database (`product_variants`); scheduled items point to it |
 | Webtrition item across days | The variant: `(mrn, portion, station, daypart)` | Scheduled items (one per day); matched per date into `variant_day_links` |
 | POS item | `(source_system, external_id)`; ids are **global across a concept**. A size modifier makes its own entry: `external_id = item\|modifier` | Staging catalog, concept maps, links |
@@ -856,8 +860,11 @@ last. IDs can't identify a variant.
   link uses the one **with a price**; if several have one, the menu that started most recently, then the lowest
   sort order (D97).
 - **The parts of a combo share one Webtrition item ID, and each shows the combo's price** (D146): a 2 fl oz dressing
-  can arrive at $14.00. Each part is kept, with its combo's name and order. The combo's price stays on the dated
-  item and is never used as the price of a part. How a combo is sold as one item is still open (§19).
+  can arrive at $14.00. Each part is kept, with its combo's name and order. The combo is an item of its own and holds
+  that price, which is never used as the price of a part (§7.10).
+- **A combo is matched by its name and its parts (D151),** then by variant like any item. A name alone isn't enough: a
+  combo with the same name and another dressing can have other allergens. When a part changes, it's a new combo; the old
+  one shows as `missing`, and a person can link the two.
 
 ### 6.2 Brands
 
@@ -1071,10 +1078,12 @@ create table stores (
 ```sql
 create table products (
   id           uuid primary key,
-  kind         text not null check (kind in ('webtrition','retail','custom')),
+  kind         text not null check (kind in ('webtrition','retail','custom','option')),
+                                            -- option: only ever part of another item (§7.10)
   owner_level  text not null check (owner_level in ('concept','company')),
   owner_id     uuid not null,               -- concept for retail, company for webtrition / custom
-  mrn          text, portion text,          -- webtrition only; portion '' when none
+  mrn          text, portion text,          -- webtrition only; portion '' when none; both null on a combo
+  combo_key    text,                        -- webtrition combo only: its name and parts (§6.1)
   template_id  uuid references item_templates,  -- which attributes the item has (§7.8)
   all_dayparts boolean not null default true,  -- custom only: a daypart added later is ticked on Any section;
                                             -- false once someone unticks one there (§15.3)
@@ -1085,11 +1094,13 @@ create table products (
                                             -- archived: archived at every store that has it (§10.5); retired: by hand
   first_seen   date, last_seen date,
   created_by   text not null,               -- 'etl', 'seed', or a user id
-  check ((kind = 'retail') = (owner_level = 'concept'))
+  check (kind = 'option' or (kind = 'retail') = (owner_level = 'concept')),
+  check (kind <> 'webtrition' or (mrn is null) = (combo_key is not null))
 );
-create unique index on products (owner_id, mrn, portion) where kind = 'webtrition';
+create unique index on products (owner_id, mrn, portion) where kind = 'webtrition' and mrn is not null;
+create unique index on products (owner_id, combo_key)    where combo_key is not null;
 create index on products (owner_id, family_key);
-create unique index on products (owner_id, name_key)     where kind <> 'webtrition';
+create unique index on products (owner_id, name_key)     where kind in ('retail','custom');
 
 -- Attributes, item templates, maps per source and per-item changes: §7.8
 
@@ -1277,7 +1288,7 @@ Taken from what the playground's screens use and what Webtrition sends (D92).
 
 | Belongs to | Fields |
 |---|---|
-| **Product** (recipe + portion) | WAND ID, MRN, portion, name, label name, description, label description, ingredients, allergens (§7.7), calories, nutrition, dietary icons, price, barcode (GTIN), gram weight, combo contents, status, which fields have local edits |
+| **Product** (recipe + portion) | WAND ID, MRN, portion, name, label name, description, label description, ingredients, allergens (§7.7), calories, nutrition, dietary icons, price, barcode (GTIN), gram weight, combo parts and options (§7.10), status, which fields have local edits |
 | **Variant** ("Served at") | Station, daypart, dates offered per menu; name, price or portion when they differ from the product's |
 | **One day** | Date, Webtrition menu item ID, menu, sort order, name and price as sent that day |
 | **Store** | Unit and location numbers, allergen list and approval (§7.7) |
@@ -1487,6 +1498,152 @@ everywhere, but its price is different at each location.
 
 One store can have both kinds, side by side on the same labels and signs.
 
+### 7.10 Combos and options
+
+**An item can have parts, in groups (D149).** That covers both cases:
+
+- **Included:** every part comes with the item. That's a combo: a salad, its protein and its dressing.
+- **A choice:** parts someone picks, adds or leaves out. Those are options, which a POS calls modifiers: one egg or two, a
+  flavor, add bacon, no tomato.
+
+The parts are items themselves, so names, translations, prices per store, out of stock and links to a source all work the
+way they already do. The dressing in a combo is the same product that's sold alone. A part that's never sold alone, such as
+"no tomato", is an item of kind `option`: it's never in a pick list and can't be scheduled.
+
+**What Webtrition sends** (lab store, 28 days, 16 combos; a test store, so real ones may differ):
+
+- One price for the whole combo, or none. Never a price per part.
+- Calories, nutrition and allergens per part, none for the whole.
+- Some combos are really a choice: "choose your style" tacos arrive as three combos. They come in as combos, and a person can
+  make them options of one item.
+
+**Price (D150).** The first of these that has a price wins:
+
+1. A local edit.
+2. A price sent for the whole item.
+3. The item's **price rule**, if someone gave it one.
+
+| Rule starts from | Then | Example |
+|---|---|---|
+| The parts, added up | Take off an amount or a percentage | Pretzel $4.50 + drink $2.50 − $1.00 = $6.00 |
+| Another item or source price | Add, subtract, multiply or divide | Studio Playground's price calculation, kept |
+
+- **A missing price is never guessed.** If any price the rule needs is missing, the item has no price and is flagged. The same
+  goes for a result below zero.
+- **Nothing is added up unless someone chose it.** Webtrition's part prices are for selling the part alone: a chips and queso
+  combo sells at $4.50, and its parts alone are $12.00 and $2.50. A Webtrition combo with no price has no price.
+- The rule is worked out at each store with that store's prices, rounded to the cent once, at the end.
+- When a sent price is used instead of the rule, the item says so.
+
+**What an option does to the price and calories (D152)**
+
+| Effect | Price | Calories |
+|---|---|---|
+| `none` | Unchanged: a flavor at no extra cost | Its own are shown, if it has any |
+| `add` | Base + option: bacon + $1.50 | Base + option |
+| `subtract` | Base − option | Base − option |
+| `replace` | The option's price is the item's price: 2 eggs, $5.50 | The option's are the item's |
+
+- Price and calories each have their own effect. Two eggs can replace the price and add to the calories.
+- **An item whose options set its price shows a range,** from the cheapest to the dearest required choice. Optional extras are
+  never part of the range.
+- **Sizes stay separate items (D65).** A concept can keep a size group as options instead, when a menu should show one item with
+  two sizes. It's one or the other for a group, so nothing shows twice.
+
+**Calories, nutrition and allergens of a combo (D153).** They're worked out from its parts and can't be edited (D96).
+
+- Calories and nutrition are the sum. If one part's value is missing, the total is missing too, never a part of the sum.
+- Allergens are every part's together, with the at-risk marks kept. If one part is unknown, the combo is unknown. If one part
+  says "Ask Us", so does the combo.
+- A dietary icon such as vegan shows only when every part has it.
+- **An option's allergens and icons stay with the option.** They're sent beside it and never mixed into the item's own.
+  Leaving something out never removes an allergen from the item.
+
+**Cues for the design (D154).** Designs are free to use the data as they like. Each group says two things about itself:
+
+| Cue | Values |
+|---|---|
+| `kind`: what it is | `size`, `flavor`, `style`, `add_on`, `removal`, `other` |
+| `show_as`: where it belongs | `description`, `callout` by the item, `list` by the item, `menu` once for the whole menu, `hidden` |
+
+- **Each option is on or off for the menu (D155).** Options from a POS start **off**, including ones that arrive later, so
+  "no tomato" stays away until someone turns on what matters, such as Texas size.
+- One group can belong to many items, such as one flavor list for every shake. With `show_as` = `menu` it's sent once for the
+  menu instead of on each item.
+- `show_as` can differ per item. A cue is a hint: a design without room for a list may leave it out.
+- **Turning on an option changes a screen only if its attribute profile has `parts` or `options`** (§7.8, D114).
+
+**Scheduling.** A combo is scheduled like any item, and has its own Served at. Its parts are in the pick list only where
+they're also served alone. Options are never scheduled; they go wherever their item goes.
+
+**Who sets them.** The item's owner sets groups, cues and price rules: the concept for retail, the company for Webtrition and
+custom items. A store has its own option prices and out of stock.
+
+**A store can turn options on and off for its own menus (D157),** because it knows what matters on its board. It's a local
+change like any other (§6.3): the store sees that it's locally applied, later changes from above don't undo it, and it can
+be reverted. A company can do the same for its stores. The owner can lock a group, and then its options are the same everywhere.
+Price rules follow §6.3 too.
+
+**Each POS is different.** A new one needs its fields mapped to groups, options and effects, not new tables. `other` and the
+raw group name are kept for what doesn't fit yet.
+
+```sql
+create table part_groups (                   -- a combo's parts, or one set of options; can be shared by items
+  id             uuid primary key,
+  owner_level    text not null check (owner_level in ('concept','company')),
+  owner_id       uuid not null,
+  name           text not null,              -- 'Flavors'; a combo's own name for its parts
+  mode           text not null check (mode in ('included','choice')),
+  kind           text check (kind in ('size','flavor','style','add_on','removal','other')),
+  min_choices    int  not null default 0,    -- 1 or more = required
+  max_choices    int,                        -- null = no limit
+  editable_below boolean not null default true,  -- false = lower levels can't turn its options on or off
+  source_system  int, external_id text,      -- the source's own modifier group
+  check ((mode = 'choice') = (kind is not null))
+);
+create unique index on part_groups (owner_id, source_system, external_id) where external_id is not null;
+
+create table part_group_items (
+  id               uuid primary key,
+  group_id         uuid not null references part_groups on delete cascade,
+  product_id       uuid not null references products,  -- the part or option, with its own price and calories
+  sort             int  not null,
+  quantity         numeric not null default 1,         -- three tortillas = 3 when the part is one
+  price_effect     text not null default 'none' check (price_effect in ('none','add','subtract','replace')),
+  calories_effect  text not null default 'none' check (calories_effect in ('none','add','subtract','replace')),
+  shown            boolean not null default false,     -- options: on the menu or not, as the owner set it
+  unique (group_id, product_id)
+);                                            -- effects and shown are for choices; included parts always count
+
+create table option_shown (                  -- on or off, changed below the owner; no row = inherited
+  group_item_id  uuid not null references part_group_items on delete cascade,
+  level          text not null check (level in ('company','store')),
+  level_id       uuid not null,
+  shown          boolean not null,
+  updated_by     uuid, updated_at timestamptz not null,
+  primary key (group_item_id, level, level_id)
+);
+
+create table product_part_groups (
+  product_id  uuid not null references products on delete cascade,
+  group_id    uuid not null references part_groups,
+  sort        int  not null default 0,
+  show_as     text not null default 'hidden' check (show_as in ('description','callout','list','menu','hidden')),
+  primary key (product_id, group_id)
+);
+
+create table product_price_rules (           -- used only when no price is set or sent
+  product_id  uuid not null references products on delete cascade,
+  level       text not null check (level in ('concept','company','store')),
+  level_id    uuid not null,
+  starts_from text not null check (starts_from in ('parts','steps')),
+  steps       jsonb not null default '[]',   -- in order: {"op":"subtract","amount":1.00}, {"op":"subtract","percent":10},
+                                             -- {"op":"add","productId":"…"}
+  updated_by  uuid, updated_at timestamptz not null,
+  primary key (product_id, level, level_id)
+);
+```
+
 ## 8. Data model: ETL
 
 ```sql
@@ -1546,14 +1703,15 @@ create table source_menu_items (             -- one dated Webtrition menu item; 
   source_system       int  not null,
   service_date        date not null,
   menu_item_id        int  not null,        -- unique per date / meal period / station, except a combo's parts
-  combo_order         int  not null default 0,  -- a part's place in its combo; 0 outside one (D146)
+  combo_order         int  not null default 0,  -- a part's place in its combo; 0 for the combo itself and outside one
   combo_name          text,
+  combo_key           text,                 -- on the combo's own row, which has no mrn (§7.10)
   menu_collection_id  int,                  -- template it came from (F1b)
   meal_period_id      int, station_id int,  -- WAND places (§6.1), already translated from Webtrition's IDs
   mrn                 text, portion text,  -- with mrn: the product
   variant_id          uuid,                 -- product_variants row for mrn + portion + station + meal period
   source_sort         int,
-  name                text, price text,     -- the menu item's own values for that day; a combo part shows the combo's price
+  name                text, price text,     -- the menu item's own values for that day; a combo's price is on its own row only
   detail_hash         text,                 -- hash of nutrition / allergens / ingredients / icons
   primary key (store_id, source_system, service_date, menu_item_id, combo_order),
   foreign key (store_id, source_system, service_date) references source_menu_days on delete cascade
@@ -2056,7 +2214,8 @@ Runs when a site is switched on (§5.8), and again whenever a new menu template 
    day). Forced pulls follow F2b's rules.
 2. **Expand sizes:** an item with size modifiers (small, medium, large, or similar) becomes one catalog
    entry per size (`external_id = item|modifier`, `parent_id = item`), each with its own price and
-   attributes (D65). The attribute map says which modifier groups are sizes.
+   attributes (D65). The attribute map says which modifier groups are sizes. Every other modifier group of a linked
+   item becomes an option group, with its options not shown until someone turns them on (§7.10).
 3. Diff against `source_catalog_items`: new, changed, gone.
 4. **New:** if `concept_item_maps` has it, link the store's projection right away. Otherwise it stays
    in the **staging catalog**. A POS pull never creates a projection (§7.9).
@@ -2125,7 +2284,9 @@ Runs when a site is switched on (§5.8), and again whenever a new menu template 
    5. linked sources in priority order: the lowest-numbered link whose attribute map includes the attribute,
       skipping sources not active at the store. This fills gaps: Webtrition doesn't map out_of_stock, so
       a POS linked at priority 2 supplies it;
-   6. otherwise empty.
+   6. for the price, the item's price rule, if it has one (§7.10). Calories, nutrition and allergens of a combo
+      come from its parts;
+   7. otherwise empty.
 5. **Order:** if the day has a lock (F10), follow it. Otherwise pinned `position`, then source
    `sortOrder`, then Webtrition menu item id (category fill: category order, then name). Items with no
    source sort after source items.
@@ -2343,6 +2504,11 @@ One shape for one date or a range. Attributes are trimmed to the target's attrib
               "price": "7.50",
               "icons": ["…"],
               "brand": { "slug": "taco-corner", "name": "Taco Corner", "logoUrl": "…", "logoDarkUrl": null },
+              "options": [
+                { "groupId": "…", "name": "Extras", "kind": "add_on", "showAs": "callout", "min": 0, "max": null,
+                  "items": [ { "productId": "…", "name": "Bacon", "price": "1.50", "priceEffect": "add", "priceWith": "9.00",
+                               "calories": 80, "caloriesEffect": "add", "allergens": [] } ] }
+              ],
               "link": { "state": "linked", "menuItemId": 123456 },
               "freshness": { "state": "validated", "fetchedAt": "2026-11-25T14:04:58Z" }
             },
@@ -2371,8 +2537,12 @@ One shape for one date or a range. Attributes are trimmed to the target's attrib
 | `items[].kind` | `webtrition`, `retail` or `custom` |
 | `items[].link` | Webtrition only: `planned`, `linked` or `missing`, and the menu item id when linked |
 | `items[].brand` | `{ slug, name, logoUrl, logoDarkUrl }` as it applies at the store, or `null` when the station has no brand |
+| `items[].parts` | A combo's parts in order: `{ productId, name, quantity, calories, allergens }`. No part has a price here |
+| `items[].options` | Option groups with at least one option turned on, except `hidden` ones. `priceWith` is the item's price with that option, so a design needs no math of its own |
+| `items[].priceRange` | `{ from, to }` when a required choice sets the price; `price` is then `null`. `caloriesRange` works the same way |
+| `dayparts[].options` | Groups shown as `menu`: sent once, with the `productIds` they apply to |
 | `items[].freshness` | Webtrition and POS-sourced values: `validated`, `stale`, `unvalidated`, `limited`, with the fetch time |
-| Attribute fields | Only those in the target's attribute profile (name, price, icons, calories, allergens, description, nutrition, out_of_stock …) |
+| Attribute fields | Only those in the target's attribute profile (name, price, icons, calories, allergens, description, nutrition, out_of_stock, parts, options …) |
 
 Past days carry `"schedule": { "source": "shown" }` and the version that was sent. A daypart that runs
 past midnight is listed under the date it starts on.
@@ -2775,8 +2945,9 @@ required for the phase named in §17.
 | R-ETL-17 | A failed, empty or single menu list check never archives products | Return an empty menu list once: nothing changes state | §5.8, D86 |
 | R-ETL-18 | Every Webtrition request for a site is recorded, including failed ones, with no menu content or keys | Block the source and send a test request: the history shows Failed with a reason | §5.8, D140 |
 | R-ETL-19 | A day with more than 1,000 items is saved whole | Load a day of 3,114 items: all of them are saved, or none | §5.8, D145 |
-| R-ETL-20 | A combo's price never becomes the price of one of its parts | Load a combo of three parts at $14.00: three products with no price of their own; the dated items show the combo and its price | §6.1, D146 |
+| R-ETL-20 | A combo is one item with its own price, and never gives that price to a part | Load a combo of three parts at $14.00: one combo at $14.00, and three products with no price from it | §6.1, §7.10, D146 |
 | R-ETL-21 | A new item is never saved without its full detail | Add an item and fail its station's request: the saved menu stays as it was, and the next check adds the item with its allergens | §5.8, D147 |
+| R-ETL-22 | A POS item's modifier groups arrive as option groups, turned off | Pull an item with sizes, flavors and "no tomato": sizes become items, the others option groups with nothing shown. Add a flavor in the POS: it arrives turned off | F3, §7.10, D155 |
 
 ### 16.4 Products (`R-PD`)
 
@@ -2808,6 +2979,13 @@ required for the phase named in §17.
 | R-PD-27 | Values can't be set on a device, menu or position | Only the item and its Served at pairs accept a value; moving a Webtrition label to another location group doesn't change its items' names or prices | §6.4, D122 |
 | R-PD-28 | A meal station's rule gives an item its brand, menu and position; one without a rule still works | "burgers - sides" lands in Sides on the Burgers menu with the brand's look; an item from "salad" is listed as not positioned and can still be scheduled | §6.4, D124 |
 | R-PD-29 | A store with no categories or rules can build every menu by hand | Items with no category: place them on a sign with positions and on one without; both show what was placed, in order, with no suggestions or warnings. Add a rule later: placed items stay put | §6.4, D125 |
+| R-PD-30 | A combo is matched by its name and parts | Load it again in a new menu: still `linked`. Swap its dressing: a new combo, and the old one is `missing` | §6.1, D151 |
+| R-PD-31 | The price order is local edit, sent price, rule; a missing price is never guessed | A pretzel and drink deal at $1.00 off is $6.00. Send a price of $5.75: that shows. Remove it and the drink's price: no price, flagged | §7.10, D150 |
+| R-PD-32 | A combo's allergens, calories and icons come from its parts | Parts with "Milk", "Eggs*" and no allergen text: unknown. Make the last one Wheat: "Eggs, Milk, Wheat". One part without calories: no total. One part not vegan: no vegan icon | §7.10, D153 |
+| R-PD-33 | An option's allergens never mix with the item's | Turn on Add cheese: Milk is sent with the option, and the item's own allergens don't change | §7.10, D153 |
+| R-PD-34 | Each effect gives the right price | Base $5.00: add $1.50 gives $6.50, subtract $0.50 gives $4.50, replace with $5.50 gives $5.50, none gives $5.00. A required 1 egg $4.50 or 2 eggs $5.50 with no base shows $4.50 to $5.50 | §7.10, D152 |
+| R-PD-35 | Turning an option on changes only the targets that use options | Turn on Texas size: a sign with `options` gets it, a label without keeps the same hash | §7.10, D154, D155 |
+| R-PD-36 | A store turns options on and off for itself | The owner has Texas size off. Store A turns it on: only A's menus show it. The owner changes it for everyone: A keeps its own until it reverts. Lock the group: A's change is refused, in the UI and the API | §7.10, D157 |
 | R-SCH-17 | A location group shows the menus scheduled for that day and daypart | Burgers Monday, Panini Tuesday at one location group: its screens change menu, and the drive-thru's hours don't affect the dining room | §6.4, D121 |
 | R-SCH-18 | A Webtrition item follows the same schedule wherever it's placed; a custom item follows nothing | An All Day item on Breakfast and Lunch pages shows on both on All Day's days; off on one leaves the other. A custom item has only On and Off | §4.9, D126 |
 | R-PD-6 | Name check before creating by hand | A duplicate custom name is refused | §7.2 |
@@ -2892,7 +3070,7 @@ Each phase is reviewed before the next starts.
 |---|---|---|
 | **0. Approve** | This document | Approved; status changed above |
 | **1. Schemas** | `product`, `etl`, `schedule` schemas with §7–9 tables in the playground Supabase; hierarchy and one demo store | Migration applies cleanly; RLS stays open for the playground. Covers R-DB-1–5, R-DB-7 |
-| **2. ETL Webtrition** (R-INF-2, R-INF-3, R-ETL-1–7, R-ETL-9, R-ETL-11–20) | `populate-menu-data` becomes the ETL: `seed` (F1), new template detection (F1b), sync policies, scheduler, queue and rate limiter, validate here and now (F2), cached / uncached / forced (F2b), `source-menu`, `validate` | First a small proof: one function, one lab day, one table, showing that Compass accepts calls from Supabase and a large day fits its limits. Then: one site switched on from Admin's list and seeded for one cycle; today re-validated every 15 min; a forced refresh and an uncached future week both work; projections in `location_products` |
+| **2. ETL Webtrition** (R-INF-2, R-INF-3, R-ETL-1–7, R-ETL-9, R-ETL-11–22) | `populate-menu-data` becomes the ETL: `seed` (F1), new template detection (F1b), sync policies, scheduler, queue and rate limiter, validate here and now (F2), cached / uncached / forced (F2b), `source-menu`, `validate` | First a small proof: one function, one lab day, one table, showing that Compass accepts calls from Supabase and a large day fits its limits. Then: one site switched on from Admin's list and seeded for one cycle; today re-validated every 15 min; a forced refresh and an uncached future week both work; projections in `location_products` |
 | **3. Product DB API** (R-PD-1–3, R-PD-5–7) | RPC functions for §12.1 (search, upsert-from-source, overrides, links); `product.changed` via `pg_notify` | Search returns available and unavailable items; an override shows up in `location_products` |
 | **4. Scheduling core** (R-SCH-*, R-API-1–4, R-API-7, R-INF-5–7) | Targets, Default Week, weeks, scheduled items, `variant_day_links`, `shown_menus`; F5–F7, F10, F12, F13; `resolved_menus`, change feed, `GET /menus` with ETag; retention job (§10) | Existing demo schedules migrated and resolving the same as today's UI; a future-week scheduled item goes `planned` → `linked`; a source change during the day shows in the change feed |
 | **5. UI switch-over** (R-UI-1–6) | UI reads and writes through scheduling and product functions; week resolution moved out of `src/lib/weekSchedule.ts` / `deviceWeekProjection.ts` | Smart Labels and Products work on the new tables; old tables dropped |
@@ -2910,6 +3088,7 @@ switched on. It differs from the full design on purpose:
 | Resolved values per store in `location_products` | Which products a store has, without values (D143) | With no edits yet, they would only repeat Webtrition's |
 | Job queue, weekly date partitions | Neither (D143) | One store loads one day at a time |
 | Validation runs in store hours plus lead time | 5 AM to 10 PM in the store's own time zone, changeable per store (D148) | Webtrition sends no hours, and most stores only have WAND's default "Closed" times |
+| A combo is one item with its parts inside (§7.10) | Only the parts are saved, with the combo's name and price on the dated items | Built before this was decided; it's the next change to the import |
 
 **Playground migration notes:** `device_names` becomes `menu_targets.name`. `device_week_schedules` /
 `device_schedule_items` become `menu_weeks` / `scheduled_items`: each item becomes one row per day it's
@@ -3069,9 +3248,18 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D143 | The first build stores no resolved values per store until values can be edited, and has no job queue or date partitions while one store is on | 12-24 |
 | D144 | The first load is started by a person in Admin and shows its progress, one day at a time. It becomes automatic with the overnight build | 12-24 |
 | D145 | Ask Compass for up to 10,000 items a day; its own limit is 1,000 | 12-24 |
-| D146 | A combo's parts are kept separately, and the combo's price is never a part's price. **Proposed — confirm** | 12-24 |
+| D146 | A combo's parts are kept separately, and the combo's price is never a part's price. The combo itself is an item (D149) | 12-24 |
 | D147 | Checks during the day use the light response; full detail only for new or changed items, read by station. Existing recipes get full detail overnight | 12-25 |
 | D148 | First build: updates run 5 AM to 10 PM in the time zone on WAND's store record. A store with no time zone, or an unknown one, isn't updated by itself; it's never guessed | 12-25 |
+| D149 | One model for combos and options: an item has groups of parts, either all included or a choice | 12-25 |
+| D150 | Price order: local edit, price sent for the whole item, then a price rule. Nothing is added up unless someone chose it, and a missing price is never guessed | 12-25 |
+| D151 | A Webtrition combo is matched by its name and its parts | 12-25 |
+| D152 | An option leaves, adds to, subtracts from or replaces the price, and separately the calories. Sizes stay separate items unless a concept keeps them as options | 12-25 |
+| D153 | A combo's calories, nutrition and allergens come from its parts; one unknown part makes the total unknown. An option's allergens stay with the option | 12-25 |
+| D154 | Each group carries cues for the design: what it is, and where it belongs. The design decides how to use them | 12-25 |
+| D155 | Each option is turned on or off for the menu. Options from a POS start off | 12-25 |
+| D156 | An option is an item of its own kind, so prices per store, translations, out of stock and source links work without anything new. It can't be scheduled | 12-25 |
+| D157 | A company or store can turn options on and off for itself, as a local change that can be reverted. The owner can lock a group | 12-25 |
 
 ## 19. Open items and proposed decisions
 
@@ -3093,7 +3281,6 @@ build to the proposal until they're confirmed or changed.
 | P11 | Each source's real limits for its first policy | Confirm PAR's daily sync time and other POS rates in phase 2 | §5.2 |
 | P12 | How long archived products are kept | 90 days; 366 days (a year and a day) if they have edits, so an annual or seasonal menu can recall them | §10.5, D68 |
 | P13 | Should labels using a brand or station ever fill automatically, and by what rules (which items deserve a label, which label gets which)? | Open, being thought through. Until then a person chooses (D106) | §4.10 |
-| P14 | How is a combo sold as one item, at its own price? | Open. Until then its parts are separate products with no price from the combo (D146) | §6.1 |
 
 ## Change log
 
@@ -3105,6 +3292,7 @@ build to the proposal until they're confirmed or changed.
 | 2.18 | 2026-12-24 | The site list is WAND's integration settings read live, with request history and a test request (§5.8, §8, §12.2, D139, D140); `etl_site_changes`, `etl_runs`; `etl_sites.synced_at` removed; R-ETL-18 |
 | 2.19 | 2026-12-24 | What the first import build does differently (§17, D141–D144), and what a real 28 days showed: more than 1,000 items in a day, stalls, and combos (§5.8, §6.1, D145, D146); R-ETL-19, R-ETL-20 |
 | 2.20 | 2026-12-25 | How daily checks find new items without reading everything in full (§5.8, D147), and when the first build updates a store (§17, D148); R-ETL-21 |
+| 2.21 | 2026-12-25 | Combos and options (new §7.10): parts in groups, price rules, calories and allergens from the parts, and cues for designs (§6.1, §7.2, F3, F6, §12.4); `part_groups`, `part_group_items`, `option_shown`, `product_part_groups`, `product_price_rules`, `products.combo_key`, kind `option`; D149–D157; P14 closed; R-ETL-22, R-PD-30–36 |
 | 2.15 | 2026-12-24 | Two ways items are made (new §7.9): imported from stores with translations shared through the company, or made at the concept and only linked. Bulk POS import removed (F3, F4, `concept_source_rules`, `create_mode` `seed`); `editable_below`, `product_values.origins`; D18 superseded. Location groups, menus, positions and categories kept apart, Served at for every kind of item (new §6.4: `location_groups`, `menus`, `menu_positions`, `menu_position_rules`, `location_group_menus`), label description; categories never required (D7 superseded); items follow a schedule only when another system made it, and the product shows and can remove where it's used (§4.9); custom items have editable dayparts and days, all by default (§15.3, `offered_dayparts`, `offered_days`; part of D72 superseded); D116–D128; R-PD-23–29, R-SCH-17–18 |
 | 2.14 | 2026-12-24 | Guiding principle in §1; brands from Studio (new §6.2, `store_place_brands`); labels and zones can follow a brand or station, which suggests items for a person to choose (new §4.10); `items[].brand` in the menu response; attributes, item templates, source maps and per-item source changes (new §7.8, F6 value order); one inheritance rule, and higher-level edits keep local values (new §6.3, D4 superseded); D101–D115, P13; R-PD-14–22, R-SCH-15–16 |
 | 2.13 | 2026-12-24 | Matching across menus by product and variant, with stations and dayparts compared by name (new §6.1: `menu_places`, `menu_place_names`, `source_place_ids`); Compass direct for everything; no assumed menu schedule; product fields (§7.6) and allergens (§7.7, `store_allergen_rules`); D89–D100; R-PD-10–13 |
