@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | **Proposed — awaiting approval.** No build work starts until this is approved. |
-| **Version** | 2.23 · 2026-12-25 |
+| **Version** | 2.24 · 2026-12-25 |
 | **Owner** | Eric Melgaard |
 | **Scope** | Three connected systems behind Operator Hub menus: the **product database** (what an item is), the **ETL server** (every call to Webtrition and POS sources) and **scheduling + validation** (where and when an item shows on smart labels and signage menu zones). Infrastructure, SQL tables, logic, APIs, security, service levels, UI representation and requirements for all three. |
 | **Source of truth** | This file: `MENU_PLATFORM_DESIGN.md` in the public repo [`ericmelgaard/menu-platform-spec`](https://github.com/ericmelgaard/menu-platform-spec). Rendered at https://ericmelgaard.github.io/menu-platform-spec/ (rebuilt on every push). Any rendered page is a copy of it. Change this file first, add a row to the change log, then rebuild. |
@@ -3200,7 +3200,7 @@ switched on. It differs from the full design on purpose:
 | `product_links` between products and sources | None (D142) | A Webtrition product is its recipe number and portion. Links matter when a POS item can feed a product |
 | Resolved values per store in `location_products` | Which products a store has, without values (D143) | With no edits yet, they would only repeat Webtrition's |
 | Job queue, weekly date partitions | Neither (D143) | One store loads one day at a time |
-| 7 days of Archiving soon, deleted after 30 or 366 days (§10.5) | Archived the day its menu ends, deleted after 90 or 366 days | Built before D167. To be changed to match |
+| Keep longer, not archiving what's in use, and 366 days for products with edits (§10.5, §10.6) | None yet. The 7 and 30 days work as designed | Nothing can be edited or scheduled there yet |
 | Validation runs in store hours plus lead time | 5 AM to 10 PM in the store's own time zone, changeable per store (D148) | Webtrition sends no hours, and most stores only have WAND's default "Closed" times |
 | Shared part groups (§7.10) | A Webtrition combo is one item, with its parts in a simple list (`product_parts`) | Groups are for options, which come with the first POS |
 
@@ -3420,6 +3420,7 @@ build to the proposal until they're confirmed or changed.
 | 2.21 | 2026-12-25 | Combos and options (new §7.10): parts in groups, price rules, calories and allergens from the parts, and cues for designs (§6.1, §7.2, F3, F6, §12.4); `part_groups`, `part_group_items`, `option_shown`, `product_part_groups`, `product_price_rules`, `products.combo_key`, kind `option`; D149–D157; P14 closed; R-ETL-22, R-PD-30–36 |
 | 2.22 | 2026-12-25 | No allergen text means none, not unknown (§7.7, §7.10, D158); R-PD-12, R-PD-32; combos in the first import build (§17) |
 | 2.23 | 2026-12-25 | Approval and archiving of custom products (new §10.6, §15.8): usable at once, reviewed in Studio; approved and Studio-made products stay until removed. One clock for custom and Webtrition: 7 days of Archiving soon, archived, deleted 30 days later, or 366 for Webtrition products with edits (§10.5, §15.7). Keep longer and Last used. `products.review`, `all_stores`, `made_at_store`, `location_products.archive_on`; D159–D167; R-PD-5, R-PD-9, R-PD-37–44, R-UI-11, R-UI-21; P12, P14 |
+| 2.24 | 2026-12-25 | The first import build now follows D167: 7 days of Archiving soon, deleted 30 days after archiving. What it still leaves out is listed (§17) |
 | 2.15 | 2026-12-24 | Two ways items are made (new §7.9): imported from stores with translations shared through the company, or made at the concept and only linked. Bulk POS import removed (F3, F4, `concept_source_rules`, `create_mode` `seed`); `editable_below`, `product_values.origins`; D18 superseded. Location groups, menus, positions and categories kept apart, Served at for every kind of item (new §6.4: `location_groups`, `menus`, `menu_positions`, `menu_position_rules`, `location_group_menus`), label description; categories never required (D7 superseded); items follow a schedule only when another system made it, and the product shows and can remove where it's used (§4.9); custom items have editable dayparts and days, all by default (§15.3, `offered_dayparts`, `offered_days`; part of D72 superseded); D116–D128; R-PD-23–29, R-SCH-17–18 |
 | 2.14 | 2026-12-24 | Guiding principle in §1; brands from Studio (new §6.2, `store_place_brands`); labels and zones can follow a brand or station, which suggests items for a person to choose (new §4.10); `items[].brand` in the menu response; attributes, item templates, source maps and per-item source changes (new §7.8, F6 value order); one inheritance rule, and higher-level edits keep local values (new §6.3, D4 superseded); D101–D115, P13; R-PD-14–22, R-SCH-15–16 |
 | 2.13 | 2026-12-24 | Matching across menus by product and variant, with stations and dayparts compared by name (new §6.1: `menu_places`, `menu_place_names`, `source_place_ids`); Compass direct for everything; no assumed menu schedule; product fields (§7.6) and allergens (§7.7, `store_allergen_rules`); D89–D100; R-PD-10–13 |
