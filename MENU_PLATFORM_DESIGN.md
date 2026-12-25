@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | **Proposed — awaiting approval.** No build work starts until this is approved. |
-| **Version** | 2.19 · 2026-12-24 |
+| **Version** | 2.20 · 2026-12-25 |
 | **Owner** | Eric Melgaard |
 | **Scope** | Three connected systems behind Operator Hub menus: the **product database** (what an item is), the **ETL server** (every call to Webtrition and POS sources) and **scheduling + validation** (where and when an item shows on smart labels and signage menu zones). Infrastructure, SQL tables, logic, APIs, security, service levels, UI representation and requirements for all three. |
 | **Source of truth** | This file: `MENU_PLATFORM_DESIGN.md` in the public repo [`ericmelgaard/menu-platform-spec`](https://github.com/ericmelgaard/menu-platform-spec). Rendered at https://ericmelgaard.github.io/menu-platform-spec/ (rebuilt on every push). Any rendered page is a copy of it. Change this file first, add a row to the change log, then rebuild. |
@@ -689,7 +689,13 @@ WAND's own routes are not used:
   1,000 items unless asked for more, and one lab store day had 3,114, so ask for up to 10,000 (D145).
 - **Compass can stall for about 30 s and then return an error.** 5 of 28 full-detail days did when read two at a
   time; all worked within two more tries. Try a failed day up to three times.
-- Validation asks for the light response and compares it. Full detail is fetched only for new or changed items.
+- **Validation asks for the light response and compares it (D147).** It leaves out allergens, nutrition and icons and has
+  everything else, including Webtrition's update date for the item. Full detail is fetched only for new or changed items,
+  by asking for just their station; with news at more than three stations, the whole day is read. At the lab store: 199 KB
+  light, 1,090 KB full, 34 KB for one station.
+- **A new item isn't saved until its full detail arrives**, so it never looks as if it has no allergens.
+- **Items that look the same keep their saved details until the overnight build**, which reads every day in full. Recipes
+  change slowly; Refresh now reads full detail when someone knows one was just corrected.
 
 **Menu list check (D83, D84).** The store's menu templates say which menus exist and when they run. The
 request is always made **direct to Compass**: WAND's copy is cached for 24 hours, so it could hide a new menu
@@ -2770,6 +2776,7 @@ required for the phase named in §17.
 | R-ETL-18 | Every Webtrition request for a site is recorded, including failed ones, with no menu content or keys | Block the source and send a test request: the history shows Failed with a reason | §5.8, D140 |
 | R-ETL-19 | A day with more than 1,000 items is saved whole | Load a day of 3,114 items: all of them are saved, or none | §5.8, D145 |
 | R-ETL-20 | A combo's price never becomes the price of one of its parts | Load a combo of three parts at $14.00: three products with no price of their own; the dated items show the combo and its price | §6.1, D146 |
+| R-ETL-21 | A new item is never saved without its full detail | Add an item and fail its station's request: the saved menu stays as it was, and the next check adds the item with its allergens | §5.8, D147 |
 
 ### 16.4 Products (`R-PD`)
 
@@ -2902,7 +2909,7 @@ switched on. It differs from the full design on purpose:
 | `product_links` between products and sources | None (D142) | A Webtrition product is its recipe number and portion. Links matter when a POS item can feed a product |
 | Resolved values per store in `location_products` | Which products a store has, without values (D143) | With no edits yet, they would only repeat Webtrition's |
 | Job queue, weekly date partitions | Neither (D143) | One store loads one day at a time |
-| Seeding starts when a site is switched on | A **Load products** button in Admin, automatic later (D144) | A person can watch the first load |
+| Validation runs in store hours plus lead time | 5 AM to 10 PM in the store's own time zone, changeable per store (D148) | Webtrition sends no hours, and most stores only have WAND's default "Closed" times |
 
 **Playground migration notes:** `device_names` becomes `menu_targets.name`. `device_week_schedules` /
 `device_schedule_items` become `menu_weeks` / `scheduled_items`: each item becomes one row per day it's
@@ -3063,6 +3070,8 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D144 | The first load is started by a person in Admin and shows its progress, one day at a time. It becomes automatic with the overnight build | 12-24 |
 | D145 | Ask Compass for up to 10,000 items a day; its own limit is 1,000 | 12-24 |
 | D146 | A combo's parts are kept separately, and the combo's price is never a part's price. **Proposed — confirm** | 12-24 |
+| D147 | Checks during the day use the light response; full detail only for new or changed items, read by station. Existing recipes get full detail overnight | 12-25 |
+| D148 | First build: updates run 5 AM to 10 PM in the time zone on WAND's store record. A store with no time zone, or an unknown one, isn't updated by itself; it's never guessed | 12-25 |
 
 ## 19. Open items and proposed decisions
 
@@ -3095,6 +3104,7 @@ build to the proposal until they're confirmed or changed.
 | 2.17 | 2026-12-24 | A company or concept price follows normal inheritance, and Webtrition prices should be changed in Webtrition (§6.3, D138); R-UI-20 |
 | 2.18 | 2026-12-24 | The site list is WAND's integration settings read live, with request history and a test request (§5.8, §8, §12.2, D139, D140); `etl_site_changes`, `etl_runs`; `etl_sites.synced_at` removed; R-ETL-18 |
 | 2.19 | 2026-12-24 | What the first import build does differently (§17, D141–D144), and what a real 28 days showed: more than 1,000 items in a day, stalls, and combos (§5.8, §6.1, D145, D146); R-ETL-19, R-ETL-20 |
+| 2.20 | 2026-12-25 | How daily checks find new items without reading everything in full (§5.8, D147), and when the first build updates a store (§17, D148); R-ETL-21 |
 | 2.15 | 2026-12-24 | Two ways items are made (new §7.9): imported from stores with translations shared through the company, or made at the concept and only linked. Bulk POS import removed (F3, F4, `concept_source_rules`, `create_mode` `seed`); `editable_below`, `product_values.origins`; D18 superseded. Location groups, menus, positions and categories kept apart, Served at for every kind of item (new §6.4: `location_groups`, `menus`, `menu_positions`, `menu_position_rules`, `location_group_menus`), label description; categories never required (D7 superseded); items follow a schedule only when another system made it, and the product shows and can remove where it's used (§4.9); custom items have editable dayparts and days, all by default (§15.3, `offered_dayparts`, `offered_days`; part of D72 superseded); D116–D128; R-PD-23–29, R-SCH-17–18 |
 | 2.14 | 2026-12-24 | Guiding principle in §1; brands from Studio (new §6.2, `store_place_brands`); labels and zones can follow a brand or station, which suggests items for a person to choose (new §4.10); `items[].brand` in the menu response; attributes, item templates, source maps and per-item source changes (new §7.8, F6 value order); one inheritance rule, and higher-level edits keep local values (new §6.3, D4 superseded); D101–D115, P13; R-PD-14–22, R-SCH-15–16 |
 | 2.13 | 2026-12-24 | Matching across menus by product and variant, with stations and dayparts compared by name (new §6.1: `menu_places`, `menu_place_names`, `source_place_ids`); Compass direct for everything; no assumed menu schedule; product fields (§7.6) and allergens (§7.7, `store_allergen_rules`); D89–D100; R-PD-10–13 |
