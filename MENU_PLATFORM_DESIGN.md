@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | **Proposed — awaiting approval.** No build work starts until this is approved. |
-| **Version** | 2.21 · 2026-12-25 |
+| **Version** | 2.22 · 2026-12-25 |
 | **Owner** | Eric Melgaard |
 | **Scope** | Three connected systems behind Operator Hub menus: the **product database** (what an item is), the **ETL server** (every call to Webtrition and POS sources) and **scheduling + validation** (where and when an item shows on smart labels and signage menu zones). Infrastructure, SQL tables, logic, APIs, security, service levels, UI representation and requirements for all three. |
 | **Source of truth** | This file: `MENU_PLATFORM_DESIGN.md` in the public repo [`ericmelgaard/menu-platform-spec`](https://github.com/ericmelgaard/menu-platform-spec). Rendered at https://ericmelgaard.github.io/menu-platform-spec/ (rebuilt on every push). Any rendered page is a copy of it. Change this file first, add a row to the change log, then rebuild. |
@@ -51,7 +51,7 @@ questions from it directly.
 | What must the UI show? | §15 UI representation, requirements `R-UI-*` |
 | What is the testable list of requirements? | §16 Requirements (every one traces to a section) |
 | In what order do we build, and how do we know a phase is done? | §17 Build plan |
-| Why was a choice made? | §18 Decisions (`D1`–`D157`) |
+| Why was a choice made? | §18 Decisions (`D1`–`D158`) |
 | What is still undecided? | §19 Open items and proposed decisions |
 
 **Instructions for AI agents using this document**
@@ -1313,7 +1313,9 @@ others), and a `*` marks one that's **at risk** rather than contained.
 - **At-risk allergens are included in that list (D94)**, not shown separately. The mark is kept in the data.
 - Off by default: a store shows allergens only once that's approved (D100).
 - **"Ask Us"** text, sent when an item's allergen data is blocked, is shown in full in place of the list.
-- **No allergen text means unknown.** It's never shown as "no allergens".
+- **No allergen text means the item has none (D158),** such as lettuce. A label then lists none, and never claims "allergen
+  free". Only an item with no ingredients either is unknown. At the lab store, 472 of 2,306 products have no allergen
+  text: 441 list ingredients, and the other 31 look like headings, not food.
 - WAND's `mayContain` field is not used. It holds whatever isn't in the Big 9, not a "may contain" list.
 
 ```sql
@@ -1514,7 +1516,7 @@ way they already do. The dressing in a combo is the same product that's sold alo
 
 - One price for the whole combo, or none. Never a price per part.
 - Calories, nutrition and allergens per part, none for the whole.
-- Some combos are really a choice: "choose your style" tacos arrive as three combos. They come in as combos, and a person can
+- Some combos are really a choice: "choose your style" tacos arrive as separate combos. They come in as combos, and a person can
   make them options of one item.
 
 **Price (D150).** The first of these that has a price wins:
@@ -1553,7 +1555,8 @@ way they already do. The dressing in a combo is the same product that's sold alo
 **Calories, nutrition and allergens of a combo (D153).** They're worked out from its parts and can't be edited (D96).
 
 - Calories and nutrition are the sum. If one part's value is missing, the total is missing too, never a part of the sum.
-- Allergens are every part's together, with the at-risk marks kept. If one part is unknown, the combo is unknown. If one part
+- Allergens are every part's together, with the at-risk marks kept. A part with none adds none. If one
+  part is unknown (§7.7), the combo is unknown. If one part
   says "Ask Us", so does the combo.
 - A dietary icon such as vegan shows only when every part has it.
 - **An option's allergens and icons stay with the option.** They're sent beside it and never mixed into the item's own.
@@ -2961,7 +2964,7 @@ required for the phase named in §17.
 | R-PD-9 | Archived products are purged 90 days after archiving, or 366 days if customized, per store, then company-wide when no store has them | An unedited product archived 90 days ago is deleted; one with a company translation is kept until day 366; one still referenced is skipped and logged | §10.5, D68 |
 | R-PD-10 | Items match across menus by product and by station and daypart name | Replace a menu with a copy that has new station IDs: scheduled items stay `linked` and keep their local prices | §6.1, D91 |
 | R-PD-11 | Allergens shown follow the store's list, in alphabetical order, at-risk ones included | "Milk, Gluten, Soy*, Mustard" shows "Milk, Soybeans" in the US and "Milk, Mustard, Soybeans" in Canada | §7.7, D93, D94 |
-| R-PD-12 | Blocked or missing allergen data is never shown as none | An item with "Ask Us" shows that text; one with no text shows as unknown | §7.7, D95 |
+| R-PD-12 | Blocked or missing allergen data is never shown as none | An item with "Ask Us" shows that text. Lettuce, with ingredients and no allergen text, lists none. An item with neither shows as unknown | §7.7, D95, D158 |
 | R-PD-13 | A station renamed during a running menu keeps its schedules and local values, and the next menu matches the new name | Rename a station with the same ID: items stay `linked`. Then load a menu with new IDs and the new name: still `linked` | §6.1, D98 |
 | R-PD-14 | A station with no brand works like any other | Schedule, show and price an item from an unbranded station: no warning, `brand` is `null` | §6.2, D102 |
 | R-PD-15 | Off-list station names are linked locally without changing the concept's rules | Add a store rule for an off-list name: that store shows the brand, other stores don't | §6.2, D103 |
@@ -2981,7 +2984,7 @@ required for the phase named in §17.
 | R-PD-29 | A store with no categories or rules can build every menu by hand | Items with no category: place them on a sign with positions and on one without; both show what was placed, in order, with no suggestions or warnings. Add a rule later: placed items stay put | §6.4, D125 |
 | R-PD-30 | A combo is matched by its name and parts | Load it again in a new menu: still `linked`. Swap its dressing: a new combo, and the old one is `missing` | §6.1, D151 |
 | R-PD-31 | The price order is local edit, sent price, rule; a missing price is never guessed | A pretzel and drink deal at $1.00 off is $6.00. Send a price of $5.75: that shows. Remove it and the drink's price: no price, flagged | §7.10, D150 |
-| R-PD-32 | A combo's allergens, calories and icons come from its parts | Parts with "Milk", "Eggs*" and no allergen text: unknown. Make the last one Wheat: "Eggs, Milk, Wheat". One part without calories: no total. One part not vegan: no vegan icon | §7.10, D153 |
+| R-PD-32 | A combo's allergens, calories and icons come from its parts | Parts with "Milk", "Eggs*" and lettuce: "Eggs, Milk". Add a part with no allergen text or ingredients: unknown. One part without calories: no total. One part not vegan: no vegan icon | §7.10, D153 |
 | R-PD-33 | An option's allergens never mix with the item's | Turn on Add cheese: Milk is sent with the option, and the item's own allergens don't change | §7.10, D153 |
 | R-PD-34 | Each effect gives the right price | Base $5.00: add $1.50 gives $6.50, subtract $0.50 gives $4.50, replace with $5.50 gives $5.50, none gives $5.00. A required 1 egg $4.50 or 2 eggs $5.50 with no base shows $4.50 to $5.50 | §7.10, D152 |
 | R-PD-35 | Turning an option on changes only the targets that use options | Turn on Texas size: a sign with `options` gets it, a label without keeps the same hash | §7.10, D154, D155 |
@@ -3088,7 +3091,7 @@ switched on. It differs from the full design on purpose:
 | Resolved values per store in `location_products` | Which products a store has, without values (D143) | With no edits yet, they would only repeat Webtrition's |
 | Job queue, weekly date partitions | Neither (D143) | One store loads one day at a time |
 | Validation runs in store hours plus lead time | 5 AM to 10 PM in the store's own time zone, changeable per store (D148) | Webtrition sends no hours, and most stores only have WAND's default "Closed" times |
-| A combo is one item with its parts inside (§7.10) | Only the parts are saved, with the combo's name and price on the dated items | Built before this was decided; it's the next change to the import |
+| Shared part groups (§7.10) | A Webtrition combo is one item, with its parts in a simple list (`product_parts`) | Groups are for options, which come with the first POS |
 
 **Playground migration notes:** `device_names` becomes `menu_targets.name`. `device_week_schedules` /
 `device_schedule_items` become `menu_weeks` / `scheduled_items`: each item becomes one row per day it's
@@ -3197,7 +3200,7 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D92 | Product fields per §7.6 | 12-24 |
 | D93 | Allergens shown are the Big 9 (US) or those plus Mustard and Sulphites (Canada), alphabetical, worked out from the stored source text | 12-24 |
 | D94 | At-risk allergens are included in the allergen list shown, and recorded as at risk | 12-24 |
-| D95 | "Ask Us" text is shown in full; no allergen text means unknown, never "no allergens" | 12-24 |
+| D95 | "Ask Us" text is shown in full. The rest is superseded by D158 | 12-24 |
 | D96 | Webtrition's allergen, nutrition, calorie and ingredient values can't be edited | 12-24 |
 | D97 | When a variant appears more than once on a date, use the one with a price, then the most recently started menu, then the lowest sort order | 12-24 |
 | D98 | Within one menu a station or daypart is recognized by its Webtrition ID, so a rename keeps schedules and local values; across menus it is recognized by any name it has had | 12-24 |
@@ -3260,6 +3263,7 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D155 | Each option is turned on or off for the menu. Options from a POS start off | 12-25 |
 | D156 | An option is an item of its own kind, so prices per store, translations, out of stock and source links work without anything new. It can't be scheduled | 12-25 |
 | D157 | A company or store can turn options on and off for itself, as a local change that can be reverted. The owner can lock a group | 12-25 |
+| D158 | No allergen text means no allergens, unless the item has no ingredients either: then it's unknown. Replaces part of D95 | 12-25 |
 
 ## 19. Open items and proposed decisions
 
@@ -3293,6 +3297,7 @@ build to the proposal until they're confirmed or changed.
 | 2.19 | 2026-12-24 | What the first import build does differently (§17, D141–D144), and what a real 28 days showed: more than 1,000 items in a day, stalls, and combos (§5.8, §6.1, D145, D146); R-ETL-19, R-ETL-20 |
 | 2.20 | 2026-12-25 | How daily checks find new items without reading everything in full (§5.8, D147), and when the first build updates a store (§17, D148); R-ETL-21 |
 | 2.21 | 2026-12-25 | Combos and options (new §7.10): parts in groups, price rules, calories and allergens from the parts, and cues for designs (§6.1, §7.2, F3, F6, §12.4); `part_groups`, `part_group_items`, `option_shown`, `product_part_groups`, `product_price_rules`, `products.combo_key`, kind `option`; D149–D157; P14 closed; R-ETL-22, R-PD-30–36 |
+| 2.22 | 2026-12-25 | No allergen text means none, not unknown (§7.7, §7.10, D158); R-PD-12, R-PD-32; combos in the first import build (§17) |
 | 2.15 | 2026-12-24 | Two ways items are made (new §7.9): imported from stores with translations shared through the company, or made at the concept and only linked. Bulk POS import removed (F3, F4, `concept_source_rules`, `create_mode` `seed`); `editable_below`, `product_values.origins`; D18 superseded. Location groups, menus, positions and categories kept apart, Served at for every kind of item (new §6.4: `location_groups`, `menus`, `menu_positions`, `menu_position_rules`, `location_group_menus`), label description; categories never required (D7 superseded); items follow a schedule only when another system made it, and the product shows and can remove where it's used (§4.9); custom items have editable dayparts and days, all by default (§15.3, `offered_dayparts`, `offered_days`; part of D72 superseded); D116–D128; R-PD-23–29, R-SCH-17–18 |
 | 2.14 | 2026-12-24 | Guiding principle in §1; brands from Studio (new §6.2, `store_place_brands`); labels and zones can follow a brand or station, which suggests items for a person to choose (new §4.10); `items[].brand` in the menu response; attributes, item templates, source maps and per-item source changes (new §7.8, F6 value order); one inheritance rule, and higher-level edits keep local values (new §6.3, D4 superseded); D101–D115, P13; R-PD-14–22, R-SCH-15–16 |
 | 2.13 | 2026-12-24 | Matching across menus by product and variant, with stations and dayparts compared by name (new §6.1: `menu_places`, `menu_place_names`, `source_place_ids`); Compass direct for everything; no assumed menu schedule; product fields (§7.6) and allergens (§7.7, `store_allergen_rules`); D89–D100; R-PD-10–13 |
