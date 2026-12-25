@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | **Proposed — awaiting approval.** No build work starts until this is approved. |
-| **Version** | 2.17 · 2026-12-24 |
+| **Version** | 2.18 · 2026-12-24 |
 | **Owner** | Eric Melgaard |
 | **Scope** | Three connected systems behind Operator Hub menus: the **product database** (what an item is), the **ETL server** (every call to Webtrition and POS sources) and **scheduling + validation** (where and when an item shows on smart labels and signage menu zones). Infrastructure, SQL tables, logic, APIs, security, service levels, UI representation and requirements for all three. |
 | **Source of truth** | This file: `MENU_PLATFORM_DESIGN.md` in the public repo [`ericmelgaard/menu-platform-spec`](https://github.com/ericmelgaard/menu-platform-spec). Rendered at https://ericmelgaard.github.io/menu-platform-spec/ (rebuilt on every push). Any rendered page is a copy of it. Change this file first, add a row to the change log, then rebuild. |
@@ -715,13 +715,20 @@ served nothing on a holiday, which is why expected days always need validation.
 
 **Site list (D80).** Nothing in this section runs for a store unless it's switched on in the site list.
 
-- **Admin** has the page: every store with Webtrition settings, with its state, its last build and
-  last validation, and any error. Only people with Admin access can switch a site.
-- The list is filled from the stores' WAND integration settings (unit and location numbers). A store missing
-  either number is listed but can't be switched on.
+- **Admin** has the page: the stores with Webtrition settings under the open concept, company or store, each with
+  an Enable beta button, its last request and any error. Only people with Admin access can switch a site.
+- **The list is the stores' WAND integration settings, read live (D139).** Nothing is copied or synced: only stores
+  someone has switched are saved, with their unit and location numbers. A store missing either number is listed
+  but can't be switched on. There's no list for all of WAND, because the settings are read one concept at a time.
+- When a site is switched on, the server reads its numbers from WAND again; it doesn't trust the page's.
 - The ETL checks the list itself before each job; hiding a button isn't enough.
 - **One site is switched on during the build stage**, and the ETL refuses a second (`max_enabled_sites`).
 - Switching a site off stops its jobs and keeps its data. Who switched it, and when, is recorded.
+- **Request history (D140).** Every Webtrition request made for a site is kept for 30 days: when, what or who
+  started it, the menu day, the result with a reason, items received against the total, time and size. Switch
+  changes are kept for good. It never holds menu content, keys or sign-in tokens.
+- **Test request:** fetches and checks one day for the site that's switched on, and records the result. It
+  saves no menu items.
 
 **Retention (D86).** The product policy in §10.5 applies unchanged; the workflows add only short-lived data.
 
@@ -733,6 +740,7 @@ served nothing on a holiday, which is why expected days always need validation.
 | Later weeks someone opened | Until older than `max_age`, then fetched again when opened |
 | Expected days | Never stored; worked out from the dates offered |
 | Schedules and what was shown | 8 weeks back (§10.1) |
+| Request history (`etl_runs`) | 30 days; switch changes (`etl_site_changes`) for good |
 
 - **Archiving needs proof.** A failed or empty menu list check changes nothing; a menu has to be missing in two
   checks before its products are archived. Scheduled-ahead products are never archived.
@@ -1589,15 +1597,36 @@ create table variant_offered_days (          -- dates a variant is offered, per 
 );
 create index on variant_offered_days (store_id, service_date);
 
-create table etl_sites (                     -- the site list: which stores the ETL works for (§5.8)
+create table etl_sites (                     -- stores someone has switched, on or off (§5.8)
   store_id      uuid primary key,
   source_system int  not null,
   unit_id       text, location_id text,      -- from the store's WAND integration settings
   enabled       boolean not null default false,
   changed_by    text, changed_at timestamptz,
-  synced_at     timestamptz,                 -- when the WAND settings were last read
   check (not enabled or (unit_id is not null and location_id is not null))
 );
+
+create table etl_site_changes (              -- who switched a site, and when; kept for good (D140)
+  id            bigint generated always as identity primary key,
+  store_id      uuid not null references etl_sites,
+  enabled       boolean not null,
+  unit_id       text, location_id text,      -- the numbers it was switched with
+  changed_by    text not null, changed_at timestamptz not null default now()
+);
+
+create table etl_runs (                      -- every Webtrition request for a site, 30 days (D140)
+  id             bigint generated always as identity primary key,
+  store_id       uuid not null references etl_sites,
+  workflow       text not null,              -- test | products | week | validation
+  started_by     text,                       -- the person; null = the ETL's own schedule
+  menu_date      date not null,
+  result         text not null,              -- running | ok | failed | empty | short
+  http_status    int, items_reported int, items_received int, items_rejected int,
+  response_bytes int, fetch_ms int, error text,
+  started_at     timestamptz not null default now(),
+  finished_at    timestamptz                 -- null and older than a few minutes = it didn't finish
+);
+create index on etl_runs (store_id, started_at desc);
 ```
 
 `max_enabled_sites` is an ETL setting: 1 during the build stage (D80).
@@ -1819,7 +1848,8 @@ for 30 days; `package_deliveries` keeps 8 weeks, like `shown_menus`.
 | Store product sets | `location_products` | Always current; rebuilt on change | Enrichment and fallback |
 | Menu cycles | `source_cycles`, `template_products` | Current and next template; ended ones 1 year | Seeding, template detection, and deciding what is on the menu |
 | Offered dates | `variant_offered_days` | One rotation of each active or upcoming menu; removed when the menu ends | Expected days (§5.8) |
-| Site list | `etl_sites` | Always | Which stores the ETL works for |
+| Site list | `etl_sites`, `etl_site_changes` | Always | Which stores the ETL works for, and who switched them |
+| Request history | `etl_runs` | 30 days | Seeing what was asked for and why it failed |
 | Schedules | `menu_weeks`, `menu_autofill_rules`, `scheduled_items` | Default Week always; weeks from 8 weeks back to the furthest future week created | History and planning |
 | Variant day links | `variant_day_links` | 8 weeks back, like schedules | What each scheduled variant matched, per date |
 | Resolved menus | `resolved_menus` | Today through next week | What endpoints read |
@@ -2250,7 +2280,9 @@ policy's limits). Changed values flow through F9.
 | `PUT /sync-policies/{source}[?store]` | Admin | Change a source's policy (§5.2) |
 | `POST /seed {store[, menuCollectionId]}` | Setup, F1b | Seed one menu template (F1) |
 | `POST /harvest {productId}` | Product DB (F9b) | Harvest one product's links now |
-| `GET /sites` | Admin | The site list with state, last build, last validation and last error (§5.8) |
+| `GET /sites` | Admin | The stores that have been switched, with state, last request and last error (§5.8). The page adds the rest from WAND's integration settings |
+| `GET /sites/{store}/history[?result]` | Admin | The store's requests, newest first, and its switch changes (D140) |
+| `POST /sites/{store}/test {date}` | Admin | Test request: fetch and check one day, save no items; `409` when the store is off or a request is running |
 | `PUT /sites/{store} {enabled}` | Admin | Switch a site on or off; `409` past `max_enabled_sites` or when its unit or location number is missing |
 
 ### 12.3 Scheduling
@@ -2727,6 +2759,7 @@ required for the phase named in §17.
 | R-ETL-15 | Expected days come from stored dates and stop at the menu's end date | A week inside the range shows Expected items; the day after the end date shows none | §5.8, D78 |
 | R-ETL-16 | A new menu is found by the direct menu list check and loaded at once | Add a menu at a test store: it is seeded after the next check, this week's days first | §5.8, F1b, D83 |
 | R-ETL-17 | A failed, empty or single menu list check never archives products | Return an empty menu list once: nothing changes state | §5.8, D86 |
+| R-ETL-18 | Every Webtrition request for a site is recorded, including failed ones, with no menu content or keys | Block the source and send a test request: the history shows Failed with a reason | §5.8, D140 |
 
 ### 16.4 Products (`R-PD`)
 
@@ -2842,7 +2875,7 @@ Each phase is reviewed before the next starts.
 |---|---|---|
 | **0. Approve** | This document | Approved; status changed above |
 | **1. Schemas** | `product`, `etl`, `schedule` schemas with §7–9 tables in the playground Supabase; hierarchy and one demo store | Migration applies cleanly; RLS stays open for the playground. Covers R-DB-1–5, R-DB-7 |
-| **2. ETL Webtrition** (R-INF-2, R-INF-3, R-ETL-1–7, R-ETL-9, R-ETL-11–17) | `populate-menu-data` becomes the ETL: `seed` (F1), new template detection (F1b), sync policies, scheduler, queue and rate limiter, validate here and now (F2), cached / uncached / forced (F2b), `source-menu`, `validate` | First a small proof: one function, one lab day, one table, showing that Compass accepts calls from Supabase and a large day fits its limits. Then: one site switched on from Admin's list and seeded for one cycle; today re-validated every 15 min; a forced refresh and an uncached future week both work; projections in `location_products` |
+| **2. ETL Webtrition** (R-INF-2, R-INF-3, R-ETL-1–7, R-ETL-9, R-ETL-11–18) | `populate-menu-data` becomes the ETL: `seed` (F1), new template detection (F1b), sync policies, scheduler, queue and rate limiter, validate here and now (F2), cached / uncached / forced (F2b), `source-menu`, `validate` | First a small proof: one function, one lab day, one table, showing that Compass accepts calls from Supabase and a large day fits its limits. Then: one site switched on from Admin's list and seeded for one cycle; today re-validated every 15 min; a forced refresh and an uncached future week both work; projections in `location_products` |
 | **3. Product DB API** (R-PD-1–3, R-PD-5–7) | RPC functions for §12.1 (search, upsert-from-source, overrides, links); `product.changed` via `pg_notify` | Search returns available and unavailable items; an override shows up in `location_products` |
 | **4. Scheduling core** (R-SCH-*, R-API-1–4, R-API-7, R-INF-5–7) | Targets, Default Week, weeks, scheduled items, `variant_day_links`, `shown_menus`; F5–F7, F10, F12, F13; `resolved_menus`, change feed, `GET /menus` with ETag; retention job (§10) | Existing demo schedules migrated and resolving the same as today's UI; a future-week scheduled item goes `planned` → `linked`; a source change during the day shows in the change feed |
 | **5. UI switch-over** (R-UI-1–6) | UI reads and writes through scheduling and product functions; week resolution moved out of `src/lib/weekSchedule.ts` / `deviceWeekProjection.ts` | Smart Labels and Products work on the new tables; old tables dropped |
@@ -3001,6 +3034,8 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D136 | Price is editable at the top of an item only when it's the same everywhere it's served. When prices differ, the top shows the range and each is edited only at Served at | 12-24 |
 | D137 | One Edit button for both kinds of item, opening at the picked station or section, and one Save for the whole page | 12-24 |
 | D138 | Price follows normal inheritance: a company or concept price is used wherever no local price was applied, including where Webtrition's prices differ or are $0.00. A Webtrition price change should be made in Webtrition, and the company's edit screen says so | 12-24 |
+| D139 | The site list is the stores' WAND integration settings, read live with an Enable beta button. Only switched stores are saved | 12-24 |
+| D140 | Admin shows each site's request history (30 days) and switch changes (kept for good), and can send a test request that saves no items | 12-24 |
 
 ## 19. Open items and proposed decisions
 
@@ -3030,6 +3065,7 @@ build to the proposal until they're confirmed or changed.
 | 1.0 | 2026-11-25 | Restructured as the reference for approval: infrastructure choices, full schema, flows F1–F11, APIs, build plan |
 | 2.16 | 2026-12-24 | Served at is one row per meal station, or section for custom items, with its dayparts inside, and custom items can be at sections (§6.4, §15.3, §15.6). Price is edited at the top only when it's common; one Edit and one Save. `products.all_dayparts` and `product_variants.offered_days` replace `offered_dayparts` and `offered_days`; `product_variants.station_id` can be null; `product_values.station_id` and `any_section`; D129–D137; R-UI-15–19 |
 | 2.17 | 2026-12-24 | A company or concept price follows normal inheritance, and Webtrition prices should be changed in Webtrition (§6.3, D138); R-UI-20 |
+| 2.18 | 2026-12-24 | The site list is WAND's integration settings read live, with request history and a test request (§5.8, §8, §12.2, D139, D140); `etl_site_changes`, `etl_runs`; `etl_sites.synced_at` removed; R-ETL-18 |
 | 2.15 | 2026-12-24 | Two ways items are made (new §7.9): imported from stores with translations shared through the company, or made at the concept and only linked. Bulk POS import removed (F3, F4, `concept_source_rules`, `create_mode` `seed`); `editable_below`, `product_values.origins`; D18 superseded. Location groups, menus, positions and categories kept apart, Served at for every kind of item (new §6.4: `location_groups`, `menus`, `menu_positions`, `menu_position_rules`, `location_group_menus`), label description; categories never required (D7 superseded); items follow a schedule only when another system made it, and the product shows and can remove where it's used (§4.9); custom items have editable dayparts and days, all by default (§15.3, `offered_dayparts`, `offered_days`; part of D72 superseded); D116–D128; R-PD-23–29, R-SCH-17–18 |
 | 2.14 | 2026-12-24 | Guiding principle in §1; brands from Studio (new §6.2, `store_place_brands`); labels and zones can follow a brand or station, which suggests items for a person to choose (new §4.10); `items[].brand` in the menu response; attributes, item templates, source maps and per-item source changes (new §7.8, F6 value order); one inheritance rule, and higher-level edits keep local values (new §6.3, D4 superseded); D101–D115, P13; R-PD-14–22, R-SCH-15–16 |
 | 2.13 | 2026-12-24 | Matching across menus by product and variant, with stations and dayparts compared by name (new §6.1: `menu_places`, `menu_place_names`, `source_place_ids`); Compass direct for everything; no assumed menu schedule; product fields (§7.6) and allergens (§7.7, `store_allergen_rules`); D89–D100; R-PD-10–13 |
