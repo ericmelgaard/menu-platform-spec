@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | **Proposed — awaiting approval.** No build work starts until this is approved. |
-| **Version** | 2.24 · 2026-12-25 |
+| **Version** | 2.25 · 2026-12-26 |
 | **Owner** | Eric Melgaard |
 | **Scope** | Three connected systems behind Operator Hub menus: the **product database** (what an item is), the **ETL server** (every call to Webtrition and POS sources) and **scheduling + validation** (where and when an item shows on smart labels and signage menu zones). Infrastructure, SQL tables, logic, APIs, security, service levels, UI representation and requirements for all three. |
 | **Source of truth** | This file: `MENU_PLATFORM_DESIGN.md` in the public repo [`ericmelgaard/menu-platform-spec`](https://github.com/ericmelgaard/menu-platform-spec). Rendered at https://ericmelgaard.github.io/menu-platform-spec/ (rebuilt on every push). Any rendered page is a copy of it. Change this file first, add a row to the change log, then rebuild. |
@@ -117,7 +117,7 @@ Shared goals:
 ### 1.3 Scheduling + validation
 
 - Schedules what each smart label and signage menu zone shows, by daypart, day and week, from a
-  Default Week plus week overrides and recurring weeks (§4.7).
+  Core Menu plus week overrides and recurring weeks (§4.7).
 - **For Webtrition, schedules against the validation response**: what can be scheduled on a date is
   what Webtrition has on the menu for that date; the product database enriches it and keeps each
   variant's identity across dates (§4).
@@ -162,7 +162,7 @@ flowchart TB
 |---|---|---|
 | **ETL server** | Every call to a source. Attribute maps. The Webtrition validation cache (this week and next). POS staging catalogs. Creating and refreshing projections. | Store schedules or local overrides |
 | **Product database** | What an item *is*: projections, source links, harvested values, overrides at concept / company / store, and each store's always-available product set (`location_products`). Reached only through its **service request API**. | Know which day or target an item is on |
-| **Scheduling + validation** | Where and when an item shows: targets, Default Week, weeks, scheduled items (one per day), variant day links, order locks, resolved menus. For Webtrition targets it works from the **validation response first**. | Call a source directly, or store product attributes beyond a one-day override |
+| **Scheduling + validation** | Where and when an item shows: targets, Core Menu, weeks, scheduled items (one per day), variant day links, order locks, resolved menus. For Webtrition targets it works from the **validation response first**. | Call a source directly, or store product attributes beyond a one-day override |
 
 ## 3. Infrastructure choices
 
@@ -174,7 +174,7 @@ flowchart TB
 | I4 | **Product database behind a service request API** | Many callers (scheduling, ETL, other apps). Lets the product DB change inside without breaking callers. | Shared tables joined directly by scheduling |
 | I5 | **`location_products`: a resolved product set per store**, rebuilt on change | Enrichment for every item, the primary list for retail, and the fallback when Webtrition can't answer. A store works when sources are down. | Resolving through the source chain on every read |
 | I11 | **Webtrition scheduling reads the validation response first** (§4) | Webtrition is the system of record for what is on a menu on a date; WAND schedules and validates against that | Scheduling from the product database and only checking against Webtrition afterwards |
-| I12 | **Scheduled items are per day and store identity; the match to a menu item is stored once per variant and date** (`variant_day_links`) | Webtrition has one menu item per date, meal period and station, so one scheduled item per day lines up with at most one menu item. Whether a variant is on the menu on a date is the same for every target, so it's stored once, and a Default Week item (a weekday, no date) resolves against any date. A scheduled item survives until its date's menu item exists and keeps a visible record of what it matched | A weekly row with day masks and a link per row per date (v2.6 and earlier); storing a menu item id on the scheduled item; keeping matches only inside cached menus |
+| I12 | **Scheduled items are per day and store identity; the match to a menu item is stored once per variant and date** (`variant_day_links`) | Webtrition has one menu item per date, meal period and station, so one scheduled item per day lines up with at most one menu item. Whether a variant is on the menu on a date is the same for every target, so it's stored once, and a Core Menu item (a weekday, no date) resolves against any date. A scheduled item survives until its date's menu item exists and keeps a visible record of what it matched | A weekly row with day masks and a link per row per date (v2.6 and earlier); storing a menu item id on the scheduled item; keeping matches only inside cached menus |
 | I14 | **A compact record of what was shown** (`shown_menus`) for past days | Past days never change and must be answerable ("what did the label show last Tuesday?") even after products are renamed or repriced | Rebuilding past days from today's product data |
 | I15 | **Every date is readable by UI and API the same way** (§5.6) | An endpoint asking for a future date must get the same answer the UI shows | API reading only the cached window |
 | I13 | **Dated rows stay slim; detail is stored once per product**; date-keyed tables are partitioned by date | Keeps the cache about 10x smaller (§10) and makes retention a partition drop | Nutrition and allergens copied onto every dated row |
@@ -286,17 +286,17 @@ linking as soon as Webtrition publishes it.
 ### 4.4 How the link stays in place
 
 - A scheduled item holds its **day** and its **variant**: the product (MRN + portion) at one station in one
-  daypart. It never holds a menu item id. Its date is the week's start plus its day; a Default Week item
+  daypart. It never holds a menu item id. Its date is the week's start plus its day; a Core Menu item
   has a weekday only.
 - The match is stored **once per variant and date** (`variant_day_links`), not per scheduled item. Three
   targets carrying the Grill + Lunch Chicken Tenders on Dec 15 read the same link row.
 - Every time a date's menu items are fetched (opening the week, a forced refresh, here-and-now
   validation, the date entering this week or next), each variant scheduled at the store on that date
-  (from a week's own schedule, a recurring week or the Default Week, §4.7) is matched again and its
+  (from a week's own schedule, a recurring week or the Core Menu, §4.7) is matched again and its
   `variant_day_links` row is written.
 - `planned` becomes `linked` by itself when the date's menu items arrive. Nobody re-adds anything.
 - A scheduled item is one day, so it has one link: its variant on its date.
-- The Default Week is **followed by reference**: weeks that follow it hold no copies. A Default Week item
+- The Core Menu is **followed by reference**: weeks that follow it hold no copies. A Core Menu item
   (Tuesday) is read against any Tuesday's date and finds that date's link by its variant. Copying a week
   and recurring copy **scheduled items** (new ids), never links. Links are always made for actual dates.
 - If Webtrition moves the item to another station, daypart or portion, that date becomes `missing` (a
@@ -340,7 +340,7 @@ custom item.
 
 | Row | Table | Holds | Size |
 |---|---|---|---|
-| The week | `menu_weeks` | target, `week_start = 2026-12-13`, origin (Default Week / copy / recurring), `edited` | ~150 B |
+| The week | `menu_weeks` | target, `week_start = 2026-12-13`, origin (Core Menu / copy / recurring), `edited` | ~150 B |
 | Chicken Tenders, Tuesday | `scheduled_items` | day 2 (Tuesday), product id (company projection for MRN 13404, portion "1 each"), variant Grill + Lunch, state `auto` (follow Webtrition), sort keys, any this-day override | ~250 B |
 | Grill + Lunch Chicken Tenders, Dec 15 | `variant_day_links` | `linked`, menu item id for that date, when the date was fetched; shared with every target that has it that day | ~80 B |
 | Soup of the Day, Mon–Fri | `scheduled_items` | five rows, one per day: product id (company custom projection), no meal period, state `on` | ~5 × 250 B |
@@ -350,8 +350,8 @@ custom item.
   (validation response), then the Grill + Lunch variant's values, then the product's company and store values from the product database, then any
   this-day override. Soup of the Day gets everything from the product database. A retail item works the
   same way, with its POS price harvested per the POS sync policy.
-- **Default Week** items are stored once under the target's Default Week row, one per weekday, with no
-  dates. Weeks that follow the Default Week have **no row and no copies**; reading any date in them
+- **Core Menu** items are stored once under the target's Core Menu row, one per weekday, with no
+  dates. Weeks that follow the Core Menu have **no row and no copies**; reading any date in them
   resolves straight from these scheduled items (§4.7). A retail menu that never changes is one set of
   scheduled items, kept forever.
 - **Size:** a target's page is a few kilobytes a week; 50 targets is a few MB a week of scheduled items,
@@ -366,7 +366,7 @@ custom item.
   `state = 'hidden'` (seven of them when removed in Every day), so
   it isn't suggested again that week.
 
-### 4.7 Which scheduled items apply to a date: Default Week, recurring and edited weeks
+### 4.7 Which scheduled items apply to a date: Core Menu, recurring and edited weeks
 
 For a target and a date, the scheduler takes the first that exists:
 
@@ -377,19 +377,19 @@ For a target and a date, the scheduler takes the first that exists:
    until its optional end date. On first access to a week it lands on, its scheduled items are copied into a
    new week row for that week (new items for the new week, per the original requirement), with
    `origin = 'recurring'` and `edited = false`.
-3. **The Default Week**, by reference. No row, no copies.
+3. **The Core Menu**, by reference. No row, no copies.
 
-| | Default Week | A week set to repeat |
+| | Core Menu | A week set to repeat |
 |---|---|---|
 | What it is | The base for any week with no schedule of its own | A real, dated week that repeats every N weeks from its start date, until an optional end date |
 | Dates | None; days of the week only | Starts on a date; can alternate (every 2 weeks, a rotation) |
 | Its items | Special items, stored once | Each occurrence gets new items for its week (copied on first access) |
 | Later edits to the original | Apply at once to every week that follows it | Reach occurrences that are still unedited (`edited = false`) |
-| Precedence | Lowest: used when nothing else applies | Beats the Default Week on the weeks it lands on |
-| Best for | A menu that basically never changes (a retail brand) | Rotations, or "from Jan 4, every week is this" while the Default Week stays the fallback |
+| Precedence | Lowest: used when nothing else applies | Beats the Core Menu on the weeks it lands on |
+| Best for | A menu that basically never changes (a retail brand) | Rotations, or "from Jan 4, every week is this" while the Core Menu stays the fallback |
 
-Editing a week that follows the Default Week creates its row and copies the Default Week's scheduled items
-into it, then applies the edit; from then on it's an Override and stops following the Default Week.
+Editing a week that follows the Core Menu creates its row and copies the Core Menu's scheduled items
+into it, then applies the edit; from then on it's an Override and stops following the Core Menu.
 
 ### 4.8 Days: adding, Every day and turning a day off
 
@@ -632,7 +632,7 @@ are key lookups of stored rows; they compute only for dates outside the stored w
 
 | Data | Written when | Read by | Computed per request? |
 |---|---|---|---|
-| Scheduled items, Default Week | A person edits a schedule | Resolving | No |
+| Scheduled items, Core Menu | A person edits a schedule | Resolving | No |
 | Webtrition day cache | Every validation pull (no change = only `fetched_at` updates) | Resolving | No |
 | Variant day links | A date's menu items are fetched and matched (once per variant and date) | Resolving, UI, support | No |
 | Store product set (`location_products`) | A product, link, override or harvested value changes | Resolving, search | No |
@@ -780,8 +780,8 @@ apart from Supabase-only features (Cron, Queues, Realtime), so only those parts 
 | **Attribute map** | Per source type: which source field fills which WAND attribute. Changing POS means using another map, not changing products. |
 | **Location products** | A store's full, resolved product set. Always available. |
 | **Target** | Something that shows a menu: a smart label or a signage menu zone. |
-| **Default Week** | A target's base week. Days of the week only, no dates. |
-| **Week** | A target's schedule for one real week (Sunday to Saturday). It follows the Default Week until someone edits it. |
+| **Core Menu** | A target's base week. Days of the week only, no dates. Called the Default Week until version 2.25; code, API paths and stored values keep `default`. |
+| **Week** | A target's schedule for one real week (Sunday to Saturday). It follows the Core Menu until someone edits it. |
 | **Validation cache** | Dated Webtrition menu items, held by the ETL per day (§5, §10) |
 | **Validation response** | What the ETL returns for a store and dates: that day's menu items and their freshness. For Webtrition it is what the scheduler works from (§4) |
 | **Scheduled item** | A product (Webtrition: its variant) on a target's daypart page for **one day** (`scheduled_items`); Every day is seven. Called a *placement* before v2.7 |
@@ -1898,8 +1898,8 @@ create table scheduled_items (               -- one per day (§4.8, D66); Every 
   id                      uuid primary key,
   week_id                 uuid not null references menu_weeks on delete cascade,
   day_of_week             smallint not null check (day_of_week between 0 and 6),
-                                             -- 0 = Sunday; the date is week_start + day (the Default
-                                             -- Week has weekdays only)
+                                             -- 0 = Sunday; the date is week_start + day (the Core
+                                             -- Menu has weekdays only)
   daypart_id              uuid not null references dayparts,
   product_id              uuid not null,     -- always a projection (MRN + portion for Webtrition)
   variant_id              uuid,              -- Webtrition: required; with the date it finds the link. Retail and
@@ -2044,7 +2044,7 @@ for 30 days; `package_deliveries` keeps 8 weeks, like `shown_menus`.
 | Offered dates | `variant_offered_days` | One rotation of each active or upcoming menu; removed when the menu ends | Expected days (§5.8) |
 | Site list | `etl_sites`, `etl_site_changes` | Always | Which stores the ETL works for, and who switched them |
 | Request history | `etl_runs` | 30 days | Seeing what was asked for and why it failed |
-| Schedules | `menu_weeks`, `menu_autofill_rules`, `scheduled_items` | Default Week always; weeks from 8 weeks back to the furthest future week created | History and planning |
+| Schedules | `menu_weeks`, `menu_autofill_rules`, `scheduled_items` | Core Menu always; weeks from 8 weeks back to the furthest future week created | History and planning |
 | Variant day links | `variant_day_links` | 8 weeks back, like schedules | What each scheduled variant matched, per date |
 | Resolved menus | `resolved_menus` | Today through next week | What endpoints read |
 | What was shown | `shown_menus` | 8 weeks, like schedules | Past days are read from it; audit |
@@ -2067,7 +2067,7 @@ page, and 10 weeks of schedules (8 back, this week, next week).
 |---|---|---|
 | `source_menu_items` (14 days, slim) | ~9,000 | ~3 MB |
 | `product_source_values` + `location_products` | ~3,000 | ~10 MB |
-| `scheduled_items` (one per item per day: Default Week once, ~21,000; plus only weeks with their own schedule) | ~21,000–100,000 | ~7–35 MB |
+| `scheduled_items` (one per item per day: Core Menu once, ~21,000; plus only weeks with their own schedule) | ~21,000–100,000 | ~7–35 MB |
 | `variant_day_links` (variants scheduled at the store × dates, shared across targets) | up to ~100,000 | ~12 MB |
 | `resolved_menus` (50 × 14 days × 4 dayparts) | ~2,800 | ~12 MB |
 | `shown_menus` (50 × 56 days × 4 dayparts × ~1.5 versions, ~1 KB) | ~17,000 | ~20 MB |
@@ -2096,14 +2096,14 @@ on Webtrition.
 | **Webtrition validation** | 5,000 stores × 96 one-day pulls = ~480,000 calls a day; ~6/s on average, several times that at morning peaks. Each call takes 3–6 s, so ~100+ in flight at peak. | Validate only stores with active targets, only inside their window; one-day pulls; single-flight. **Biggest external dependency:** confirm WAND wds / Compass capacity, and consider calling Compass directly where it's faster (3.3 s vs 4–6 s measured). Lengthen `validate_every` outside meal periods if needed. |
 | **Device reads** | 250,000 targets polling every minute = ~4,000 requests/s, nearly all `304` | Reads hit precomputed `resolved_menus` by hash (cacheable in Redis or at the edge); push (webhooks / AIMS) preferred so most devices don't poll |
 | **Fan-out from one edit** | A company edit (a translation) over 300 stores re-resolves up to 300 × 50 targets × 14 days × 4 dayparts ≈ 840,000 menus; a concept edit can reach millions | Only menus containing that product (index product → scheduled items); queued in batches, **today first**, then this week, then next; idempotent and coalesced (several edits to one product = one rebuild) |
-| **Storage** | ~70–100 MB for a large store, much less for most; worst case ~500 GB for 5,000 large stores | Bounded by retention; Default Week by reference keeps schedules small; date partitions; shard by company (for example Citus) beyond a few TB |
+| **Storage** | ~70–100 MB for a large store, much less for most; worst case ~500 GB for 5,000 large stores | Bounded by retention; Core Menu by reference keeps schedules small; date partitions; shard by company (for example Citus) beyond a few TB |
 | **AIMS push** | Daypart changes across thousands of stores at the same minute | Push only changed hashes; spread through the push queue; respect AIMS rate limits |
 
 What makes it work at that scale:
 - **The request path only reads precomputed data.** Devices and the API never wait on a source for today
   through next week.
 - **Source calls are policy-driven and bounded**, per store and source, not per request.
-- **Storage is bounded** by retention, slim dated rows and Default Week by reference.
+- **Storage is bounded** by retention, slim dated rows and Core Menu by reference.
 - **Stateless services and horizontal workers.** Any worker can take any job; jobs carry idempotency keys.
 - **Per-tenant fairness.** The queue round-robins across companies so one large tenant's fan-out can't
   starve another's validation.
@@ -2144,7 +2144,7 @@ days later. Only what starts and stops it differs (§10.6). The one exception is
   ETL sees it again (`upsert-from-source` finds it by `company, mrn, portion`), the store's row goes
   back to `active` with
   every past edit in place. After a purge it's a new projection: new WAND id, no past edits.
-- **Never archived while in use** (§10.6): on a retail label, a sign, the Default Week, today or a future day
+- **Never archived while in use** (§10.6): on a retail label, a sign, the Core Menu, today or a future day
   keeps it `active`, with no clock (the UI shows it as needing attention instead, since its template has ended).
   **Never purged while referenced or on the menu:** an active or upcoming template, a kept week, a variant day link or a `shown_menus` row inside its
   retention postpones the purge. The job skips and logs any it finds.
@@ -2182,7 +2182,7 @@ store still has it.
 | Retail (made at the concept) | Never. By hand only | 30 days, once it's archived there |
 | Webtrition | **7 days** after its last menu ends, when not in use (§10.5) | 30 days, or 366 with edits |
 
-**In use (D160)** means on a retail label, on a sign, in the Default Week, or scheduled today or later. A past week doesn't
+**In use (D160)** means on a retail label, on a sign, in the Core Menu, or scheduled today or later. A past week doesn't
 count. A product in use is never archived by itself.
 
 **The 7 days (D161, D167)** are the same clock as in §10.5 (`archive_on`), and the product says **Archiving soon** the whole time.
@@ -2329,7 +2329,7 @@ Runs when a site is switched on (§5.8), and again whenever a new menu template 
 1. Find the `menu_weeks` row for (target, week).
 2. If missing: if a recurring week lands on it, copy that week's rules and scheduled items into a new row
    (new ids, `origin_item_id`, `origin = 'recurring'`, `edited = false`). Otherwise **create nothing**:
-   the week follows the Default Week by reference (§4.7). No links are copied either way.
+   the week follows the Core Menu by reference (§4.7). No links are copied either way.
 3. **Webtrition target:** get the **validation response** for the week's dates from the ETL
    (`GET /source-menu`, `mode = cached` for planning or `fresh` when forced; uncached dates are pulled on
    demand, §5.1). This is the list of what can be scheduled, per date and meal period. Enrich it with
@@ -2377,15 +2377,15 @@ Runs when a site is switched on (§5.8), and again whenever a new menu template 
    source sort after source items.
 6. Hash the result. If it changed, write `resolved_menus` and a `menu_change_feed` row (F12).
 
-### F7 · Edit the Default Week or a week
+### F7 · Edit the Core Menu or a week
 
-- **Edit the Default Week:** processes immediately. Every week that follows it (no row of its own)
-  changes at once, because it reads the Default Week by reference; nothing is re-copied. Cached menus
+- **Edit the Core Menu:** processes immediately. Every week that follows it (no row of its own)
+  changes at once, because it reads the Core Menu by reference; nothing is re-copied. Cached menus
   from **today** through next week are re-resolved and pushed in the same request. Today's
   lock still applies (removed items drop off, new ones go to the end). Past days never change.
-- **Edit a week that only follows the Default Week:** create its week row, copy the Default Week's
+- **Edit a week that only follows the Core Menu:** create its week row, copy the Core Menu's
   rules and scheduled items into it (new ids), set `edited = true` (shown as Override) and apply the edit.
-  From then on it no longer follows Default Week changes.
+  From then on it no longer follows Core Menu changes.
 - **Edit a recurring week (the original):** unedited occurrences (`edited = false`) are re-copied from
   it, from today onward. Editing an occurrence sets its `edited = true`.
 - **Copy / paste / recur:** new week rows and items with new ids. Rules, days, states and overrides
@@ -2479,24 +2479,24 @@ policy's limits). Changed values flow through F9.
 2. **Today through next week:** return `resolved_menus` with its ETag. If its source days are past
    `max_age`, queue a refresh (F2b) and return the cache with freshness states.
 3. **Further out:** find the scheduled items for that date (§4.7; a recurring week is copied on first
-   access, the Default Week is read by reference), get the validation response on demand, write links,
+   access, the Core Menu is read by reference), get the validation response on demand, write links,
    resolve the day (F6) and return it. Not stored as a resolved menu; links are kept. Hold the result
    in the memory cache until its data passes `max_age`.
 4. **Forced:** `POST /refresh` first (subject to policy), then as above.
 5. **A range of dates** (`from`/`to`): each date is answered on its own by the rules above (its own
-   week, its own schedule source, its own links), so a range can cross from a Default Week week into a
+   week, its own schedule source, its own links), so a range can cross from a Core Menu week into a
    scheduled week; the response is assembled per day (§12.4).
 
 ### F14 · Build an offline package
 
 1. Triggered when anything a package depends on changes for an offline target (`delivery = 'offline'`):
-   the Default Week, a week row or recurring week inside the horizon, a product value, daypart hours.
-2. Build the **pattern** from the Default Week: per daypart, its hours per weekday and its items in
+   the Core Menu, a week row or recurring week inside the horizon, a product value, daypart hours.
+2. Build the **pattern** from the Core Menu: per daypart, its hours per weekday and its items in
    order, grouped by variant (or product), each with the weekdays it has a scheduled item on and its
    resolved values, trimmed to
    the target's attribute profile.
 3. Add **exceptions**: each date inside the horizon (default 8 weeks, **Proposed — confirm**) whose
-   scheduled items don't come from the Default Week (a week's own schedule, a recurring week) or that has a
+   scheduled items don't come from the Core Menu (a week's own schedule, a recurring week) or that has a
    Webtrition scheduled item set to `auto` (sent as finished days, since it can't be predicted).
 4. Hash the payload as `version`. If it differs from the current one, store it as current, write a
    change feed row and notify subscribers.
@@ -2557,7 +2557,7 @@ policy's limits). Changed values flow through F9.
 | Request | Caller | Does |
 |---|---|---|
 | `GET /targets/{id}/weeks/{weekStart}` | UI, API | F5: open (create if needed), resolve, return |
-| `GET /targets/{id}/default-week` · `PATCH …` | UI | Default Week and its edits (F7) |
+| `GET /targets/{id}/default-week` · `PATCH …` | UI | Core Menu and its edits (F7) |
 | `POST/PATCH/DELETE /targets/{id}/weeks/{weekStart}/items` | UI | Add, change, hide, pin items, per day (`days`: one or more; Every day sends all seven, §4.8); Webtrition items carry `variantId` (or station + daypart); omitted, it is inferred per F8 or refused with `422 variant_required` listing the choices; a duplicate returns `409 duplicate_item` |
 | `POST /targets/{id}/weeks/{weekStart}/copy` · `/recur` | UI | Copy, paste, recurring |
 | `GET /targets/{id}/available?date&daypart` | UI | What can be scheduled: the date's validation response, enriched (Webtrition), or products (retail); each with link state |
@@ -2708,7 +2708,7 @@ unpredictable ends the pattern.
   max 1,000) and `cursor`; the response gives `nextCursor`.
 - **Rate limits (Proposed — confirm):** per device 60 requests a minute; per partner client 600 a
   minute; UI per user 300 a minute. `429` with `Retry-After`.
-- **Edit safety:** week, Default Week and scheduled item edits require `If-Match` with the version last read;
+- **Edit safety:** week, Core Menu and scheduled item edits require `If-Match` with the version last read;
   a stale version returns `409` so two people can't overwrite each other.
 
 ## 13. Security and access
@@ -2732,7 +2732,7 @@ unpredictable ends the pattern.
 |---|---|---|
 | Brand manager | Concept (or above) | Create and edit retail products, map POS items, set concept settings; edit or add item templates (§7.8); edit at concept level |
 | Company admin | Company | Edit Webtrition and custom products at company level, translations, store settings; approve, decline and archive custom products (§10.6) |
-| Store manager | Store | Schedules, Default Week, store-level overrides; make custom products and send them for approval (§10.6); brand edits / brand items only when the concept allows |
+| Store manager | Store | Schedules, Core Menu, store-level overrides; make custom products and send them for approval (§10.6); brand edits / brand items only when the concept allows |
 | Viewer | Store or company | Read only |
 
 The nearest level's value is used, and an edit higher up keeps it (D115). The role check decides who may edit at each level.
@@ -2815,11 +2815,11 @@ proposed; final wording and components follow the Operator Hub UI style guide (`
 
 | Design | UI |
 |---|---|
-| A week that follows the Default Week (no row, §4.7) | Week tile with the Default marker; "x of y labels differ from Default" counts targets whose week has its own row |
+| A week that follows the Core Menu (no row, §4.7) | Week tile with the Core marker; "x of y labels differ from the Core Menu" counts targets whose week has its own row |
 | A week with its own schedule (`edited = true`) | Override marker |
 | A recurring week or occurrence | Recurring marker; the recurring control offers "every N weeks" and an optional end date |
-| Editing the Default Week | Says the change applies now to every week that follows the Default Week |
-| First edit of a week that follows the Default Week | Says this week now has its own schedule; tile turns Override |
+| Editing the Core Menu | Says the change applies now to every week that follows the Core Menu |
+| First edit of a week that follows the Core Menu | Says this week now has its own schedule; tile turns Override |
 | Past weeks | Read only, shown from what was sent ("As shown") |
 
 ### 15.2 Items on a label or zone
@@ -3021,7 +3021,7 @@ required for the phase named in §17.
 | R-DB-2 | Three schemas: `product`, `etl`, `schedule` | Each service's tables live in its schema | I8 |
 | R-DB-3 | Date-keyed tables partitioned weekly by date | `source_menu_items`, `variant_day_links`, `resolved_menus`, `shown_menus`, `menu_change_feed` are partitioned | §10.3, I13 |
 | R-DB-4 | Dated Webtrition rows hold no nutrition or allergen detail | `source_menu_items` has `detail_hash`, no detail columns | §8, D35 |
-| R-DB-5 | Weeks that follow the Default Week have no row | Opening such a week inserts nothing into `menu_weeks` | §4.7, D42 |
+| R-DB-5 | Weeks that follow the Core Menu have no row | Opening such a week inserts nothing into `menu_weeks` | §4.7, D42 |
 | R-DB-6 | Row-level security by company and store on every table | A store user can't read another store's rows | §13.3 |
 | R-DB-7 | Retention per §10.1 runs daily | Partitions older than their window are gone after the job | §10 |
 | R-DB-8 | Edits use row versions for `If-Match` | A stale edit returns `409` | §12.6 |
@@ -3112,10 +3112,10 @@ required for the phase named in §17.
 | R-SCH-2 | Scheduled items never store a menu item id; links are stored once per variant and date | Two targets with the same variant on Dec 15 read one link row | §4.4, D67 |
 | R-SCH-3 | `planned` becomes `linked` automatically when the date is published | A future scheduled item turns `linked` after the date is fetched, with no edit | §4.3 |
 | R-SCH-11 | No predicted menus for unpublished dates (expected days stop at the menu's end date, D78); those days are recorded `not_published` and re-checked | A date with no Webtrition menu returns no pick list and a `not_published` day row | §4.3, D59 |
-| R-SCH-4 | Scheduled items for a date: own schedule, then recurring, then Default Week | The Thu–Mon example in §12.4 resolves per date | §4.7, F13 |
-| R-SCH-5 | Default Week edits apply at once to every week that follows it | Edit the Default Week; next week (no row) shows it immediately | F7, D15 |
+| R-SCH-4 | Scheduled items for a date: own schedule, then recurring, then Core Menu | The Thu–Mon example in §12.4 resolves per date | §4.7, F13 |
+| R-SCH-5 | Core Menu edits apply at once to every week that follows it | Edit the Core Menu; next week (no row) shows it immediately | F7, D15 |
 | R-SCH-6 | First edit of a following week creates its own schedule | The week gets a row and the Override marker | F7 |
-| R-SCH-7 | Recurring weeks copy on first access and can end | An occurrence after the end date follows the Default Week | §4.7, D43 |
+| R-SCH-7 | Recurring weeks copy on first access and can end | An occurrence after the end date follows the Core Menu | §4.7, D43 |
 | R-SCH-8 | Order freezes once a day is shown | A new item added after the first send goes to the end | F10, D3 |
 | R-SCH-9 | Match by variant: MRN + portion + station + daypart | A move to another station or portion turns it `missing` with `moved_to` | D60, D64 |
 | R-SCH-13 | No duplicate variant (or custom / retail product) on a daypart page; a chosen portion can settle the station | Adding the same item twice returns `409`; cup and bowl can both be placed | F8, D63 |
@@ -3131,7 +3131,7 @@ required for the phase named in §17.
 |---|---|---|---|
 | R-API-1 | `GET /menus` answers any date and ranges up to 31 days in the §12.4 shape | Past, cached and far-future dates all return | F13, §12.4 |
 | R-API-2 | ETag / `304` on menus and packages | A repeat request with the hash returns `304` | §5.5 |
-| R-API-3 | Each day reports its schedule source | A Default Week day says `default` | §12.4 |
+| R-API-3 | Each day reports its schedule source | A Core Menu day says `default` | §12.4 |
 | R-API-4 | Attributes trimmed to the target's attribute profile | A 2" label gets name, price, icons only | §12.4, D51 |
 | R-API-5 | Offline package with pattern, per-day items, hours per weekday, exceptions, version | A device applies Friday's items for any Friday offline | §12.5, F14 |
 | R-API-6 | Devices report their version; deliveries are recorded | Reconnect writes a `package_deliveries` row | F15 |
@@ -3153,9 +3153,9 @@ required for the phase named in §17.
 
 | ID | Requirement | Acceptance | Trace |
 |---|---|---|---|
-| R-UI-1 | Week tiles show Default, Override and Recurring per §15.1 | A following week shows Default; an edited one Override | §15.1 |
+| R-UI-1 | Week tiles show Core, Override and Recurring per §15.1 | A following week shows Core; an edited one Override | §15.1 |
 | R-UI-2 | Item states and freshness shown per §15.2 | Each state can be produced and is visible | §15.2 |
-| R-UI-3 | Default Week edits and first edits explain their effect | Messages appear as in §15.1 | §15.1 |
+| R-UI-3 | Core Menu edits and first edits explain their effect | Messages appear as in §15.1 | §15.1 |
 | R-UI-4 | Pick list from the validation response; search shows unavailable items as prominently | Matches §15.3 | §15.3 |
 | R-UI-9 | Product cards show the product, its variants and its other sizes; edits say whether they apply to the product or one variant | Matches §15.6 | §15.6 |
 | R-UI-8 | Dates Webtrition hasn't published show "not published yet", no pick list, search only | Open a week past the template's end date; no menu list appears | §4.3, §15.3, D59 |
@@ -3185,7 +3185,7 @@ Each phase is reviewed before the next starts.
 | **1. Schemas** | `product`, `etl`, `schedule` schemas with §7–9 tables in the playground Supabase; hierarchy and one demo store | Migration applies cleanly; RLS stays open for the playground. Covers R-DB-1–5, R-DB-7 |
 | **2. ETL Webtrition** (R-INF-2, R-INF-3, R-ETL-1–7, R-ETL-9, R-ETL-11–22) | `populate-menu-data` becomes the ETL: `seed` (F1), new template detection (F1b), sync policies, scheduler, queue and rate limiter, validate here and now (F2), cached / uncached / forced (F2b), `source-menu`, `validate` | First a small proof: one function, one lab day, one table, showing that Compass accepts calls from Supabase and a large day fits its limits. Then: one site switched on from Admin's list and seeded for one cycle; today re-validated every 15 min; a forced refresh and an uncached future week both work; projections in `location_products` |
 | **3. Product DB API** (R-PD-1–3, R-PD-5–7) | RPC functions for §12.1 (search, upsert-from-source, overrides, links); `product.changed` via `pg_notify` | Search returns available and unavailable items; an override shows up in `location_products` |
-| **4. Scheduling core** (R-SCH-*, R-API-1–4, R-API-7, R-INF-5–7) | Targets, Default Week, weeks, scheduled items, `variant_day_links`, `shown_menus`; F5–F7, F10, F12, F13; `resolved_menus`, change feed, `GET /menus` with ETag; retention job (§10) | Existing demo schedules migrated and resolving the same as today's UI; a future-week scheduled item goes `planned` → `linked`; a source change during the day shows in the change feed |
+| **4. Scheduling core** (R-SCH-*, R-API-1–4, R-API-7, R-INF-5–7) | Targets, Core Menu, weeks, scheduled items, `variant_day_links`, `shown_menus`; F5–F7, F10, F12, F13; `resolved_menus`, change feed, `GET /menus` with ETag; retention job (§10) | Existing demo schedules migrated and resolving the same as today's UI; a future-week scheduled item goes `planned` → `linked`; a source change during the day shows in the change feed |
 | **5. UI switch-over** (R-UI-1–6, R-UI-11, R-UI-21, R-PD-37–44) | UI reads and writes through scheduling and product functions; approval, archiving soon and last used, which need schedules to know what's in use; week resolution moved out of `src/lib/weekSchedule.ts` / `deviceWeekProjection.ts` | Smart Labels and Products work on the new tables; old tables dropped |
 | **6. Retail** (R-ETL-8, R-ETL-10, R-PD-4, R-UI-7) | `store_sources`, staging catalog, concept maps, items made at the concept (F3, F4), category autofill | Items made at a test concept and linked to a lab store's POS catalog; a retail sign is filled by hand, and another by category |
 | **7. Signage zones and offline** (R-API-5, R-API-6) | `menu_targets.kind = 'zone'` with reported capacity and overflow; offline packages (F14) and device reports (F15) | A zone resolves a category menu; an offline device applies its package for a week without connection |
@@ -3229,7 +3229,7 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D12 | Links fill attributes in priority order: link 1 supplies all it maps; each next link only what earlier ones don't map | 11-25 |
 | D13 | Source data always flows in for mapped attributes unless overridden; each POS has an attribute map so POS can change | 11-25 |
 | D14 | Out of stock is an attribute; display rules are out of scope | 11-25 |
-| D15 | Default Week edits process immediately; editing a week that only follows the Default Week gives it its own schedule | 11-25 |
+| D15 | Core Menu edits process immediately; editing a week that only follows the Core Menu gives it its own schedule | 11-25 |
 | D16 | Webtrition projections go inactive after two cycles unseen; retail projections don't. (Superseded by D68) | 11-25 |
 | D17 | Retail projections come first, then links; a new POS is a mapping exercise, not an import | 11-25 |
 | D18 | ~~Retail projections are seeded at the concept; a one-time import from the concept's first POS is optional~~ Superseded by D118 | 11-25 |
@@ -3250,7 +3250,7 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D31 | A person can update a single projection on demand (e.g. to see a recipe change) | 11-25 |
 | D32 | For Webtrition targets the scheduler works from the validation response; the product database enriches it and is the fallback | 11-25 |
 | D33 | ~~Placements store product + meal period, never a menu item id; links are made per date in `menu_item_links`~~ Superseded by D66 and D67 (never a menu item id still holds) | 11-25 |
-| D34 | Copy and recur copy scheduled items, never links (Default Week: see D42) | 11-25 |
+| D34 | Copy and recur copy scheduled items, never links (Core Menu: see D42) | 11-25 |
 | D35 | Dated Webtrition rows are slim; nutrition and allergen detail is stored once per product | 11-25 |
 | D36 | Retention per §10; date-keyed tables are partitioned by date so retention drops partitions | 11-25 |
 | D37 | A week stores scheduled items only (product identity, day, position, this-day overrides); values are resolved at read time, for Webtrition, custom and retail items alike | 11-25 |
@@ -3258,12 +3258,12 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D39 | UI and API get the same answer for any date: past from what was shown, today to next week from the cache, later dates resolved on demand | 11-25 |
 | D40 | What was sent to each target is kept as a compact record (`shown_menus`) for 8 weeks; past days are read from it, never re-resolved | 11-25 |
 | D41 | Airflow is not used for the core (request path, validation, queue); it's acceptable only for light scheduled batch work | 11-25 |
-| D42 | The Default Week is followed by reference: weeks that follow it have no row and no copies; a week row exists only when that week has its own schedule | 11-25 |
+| D42 | The Core Menu is followed by reference: weeks that follow it have no row and no copies; a week row exists only when that week has its own schedule | 11-25 |
 | D43 | A recurring week copies its scheduled items into each week it lands on, on first access; it can have an end date | 11-25 |
 | D44 | Built to run as an enterprise service: precomputed reads, policy-bounded source calls, batched today-first fan-out, per-tenant fairness (§10.4) | 11-25 |
 | D45 | Menus are resolved when something changes and stored; reads are lookups; only dates after next week are computed per request (§5.7) | 11-25 |
 | D46 | One response shape for one date or a range (up to 31 days), with per-day and per-daypart hashes and a schedule source marker (§12.4) | 11-25 |
-| D47 | Each date in a range is resolved on its own, so a range can cross from a Default Week week into a scheduled week | 11-25 |
+| D47 | Each date in a range is resolved on its own, so a range can cross from a Core Menu week into a scheduled week | 11-25 |
 | D48 | Offline retail devices get a weekly pattern with per-day items, hours per weekday and dated exceptions, versioned (§12.5) | 11-25 |
 | D49 | Daypart hours are stored per weekday in the store's time zone | 11-25 |
 | D50 | A daypart that runs past midnight belongs to the date it starts on | 11-25 |
@@ -3283,7 +3283,7 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D64 | Each portion is its own projection (`company, mrn, portion`), with its own station + daypart variants; portions of one MRN share a `family_key` for display only. Choosing a portion can settle the station | 11-25 |
 | D65 | Other sources follow the same rule where possible: a POS item with size modifiers becomes one projection per size (`item\|modifier`), grouped by `family_key`. Done in ETL processing, not the UI | 11-25 |
 | D66 | A scheduled item (called a placement before v2.7) is one variant on one daypart page on **one day**: adding on a day creates that day only, Every day creates seven. Day states are `auto`, `on` and `hidden` (autofill only); turning a day off deletes that day's item. Replaces the weekly row with `on_mask` / `off_mask` | 11-26 |
-| D67 | The match to a source menu item is stored once per variant and date (`variant_day_links`), shared by every scheduled item with that variant that day; Default Week items find it by their variant and the actual date. Replaces per-item `variant_day_links` | 11-26 |
+| D67 | The match to a source menu item is stored once per variant and date (`variant_day_links`), shared by every scheduled item with that variant that day; Core Menu items find it by their variant and the actual date. Replaces per-item `variant_day_links` | 11-26 |
 | D68 | Products no longer on the menu, per store: archived at once per D69 (soft delete, edits kept, comes back when a template has it), or by hand; purged 90 days after archiving, or a year and a day if it has edits. Never archived while in use (D160). (Its rule for custom and retail products is replaced by D159; the timing by D167.) Supersedes D16 | 12-03 |
 | D69 | Whether a Webtrition product is on the menu at a store is decided by the store's menu templates (menu list check, F1b) and what each template contains (`template_products`), not by days unseen. ~~A product in no active or upcoming template is archived at once; there's no Not on the menu step~~ (replaced by D167). Replaces the 28-day rule in v2.8 | 12-18 |
 | D70 | A scheduled item follows a daypart's days: the page's when it serves the product, else the product's own (stored in `follows_meal_period_id`, or worked out when read for items without one). All pages adds to every page, as Every day adds to every day | 12-23 |
@@ -3376,7 +3376,7 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D157 | A company or store can turn options on and off for itself, as a local change that can be reverted. The owner can lock a group | 12-25 |
 | D158 | No allergen text means no allergens, unless the item has no ingredients either: then it's unknown. Replaces part of D95 | 12-25 |
 | D159 | A custom product made in Operator Hub is usable at once and goes to Studio for approval. Not approved and not in use for 7 days: archived, then deleted after 30 more. Approved products, and those made in Studio, stay until someone removes them. Replaces the custom and retail part of D68 | 12-25 |
-| D160 | In use = on a retail label, a sign, the Default Week, or scheduled today or later. A product in use is never archived by itself | 12-25 |
+| D160 | In use = on a retail label, a sign, the Core Menu, or scheduled today or later. A product in use is never archived by itself | 12-25 |
 | D161 | The 7 days start again when a product stops being in use, when the request is sent again, and with Keep longer | 12-25 |
 | D162 | Approval picks the stores: the one that made it, chosen ones, or all. Custom names are unique per store, not per company | 12-25 |
 | D163 | Studio can archive a product that's in use, after seeing where, now or after today. Stores can't | 12-25 |
@@ -3384,6 +3384,7 @@ row that day); MRNs become projections; the stored variant becomes `variant_id`.
 | D165 | A duplicate can be replaced by an existing product, which takes its places on labels and schedules | 12-25 |
 | D166 | Values typed when an item is made belong to the item, so later edits in Studio reach the store that made it | 12-25 |
 | D167 | One clock for custom and Webtrition products: 7 days of Archiving soon, archived, deleted 30 days later. Webtrition products with edits are kept 366 days, so a seasonal menu can bring them back. Replaces the timing in D68 and D69 | 12-25 |
+| D168 | The base week is called the **Core Menu** on every screen and in the docs, not the Default Week. Code, API paths and stored values keep `default` | 12-26 |
 
 ## 19. Open items and proposed decisions
 
@@ -3421,6 +3422,7 @@ build to the proposal until they're confirmed or changed.
 | 2.22 | 2026-12-25 | No allergen text means none, not unknown (§7.7, §7.10, D158); R-PD-12, R-PD-32; combos in the first import build (§17) |
 | 2.23 | 2026-12-25 | Approval and archiving of custom products (new §10.6, §15.8): usable at once, reviewed in Studio; approved and Studio-made products stay until removed. One clock for custom and Webtrition: 7 days of Archiving soon, archived, deleted 30 days later, or 366 for Webtrition products with edits (§10.5, §15.7). Keep longer and Last used. `products.review`, `all_stores`, `made_at_store`, `location_products.archive_on`; D159–D167; R-PD-5, R-PD-9, R-PD-37–44, R-UI-11, R-UI-21; P12, P14 |
 | 2.24 | 2026-12-25 | The first import build now follows D167: 7 days of Archiving soon, deleted 30 days after archiving. What it still leaves out is listed (§17) |
+| 2.25 | 2026-12-26 | The Default Week is now called the Core Menu (D168). Only the name changes |
 | 2.15 | 2026-12-24 | Two ways items are made (new §7.9): imported from stores with translations shared through the company, or made at the concept and only linked. Bulk POS import removed (F3, F4, `concept_source_rules`, `create_mode` `seed`); `editable_below`, `product_values.origins`; D18 superseded. Location groups, menus, positions and categories kept apart, Served at for every kind of item (new §6.4: `location_groups`, `menus`, `menu_positions`, `menu_position_rules`, `location_group_menus`), label description; categories never required (D7 superseded); items follow a schedule only when another system made it, and the product shows and can remove where it's used (§4.9); custom items have editable dayparts and days, all by default (§15.3, `offered_dayparts`, `offered_days`; part of D72 superseded); D116–D128; R-PD-23–29, R-SCH-17–18 |
 | 2.14 | 2026-12-24 | Guiding principle in §1; brands from Studio (new §6.2, `store_place_brands`); labels and zones can follow a brand or station, which suggests items for a person to choose (new §4.10); `items[].brand` in the menu response; attributes, item templates, source maps and per-item source changes (new §7.8, F6 value order); one inheritance rule, and higher-level edits keep local values (new §6.3, D4 superseded); D101–D115, P13; R-PD-14–22, R-SCH-15–16 |
 | 2.13 | 2026-12-24 | Matching across menus by product and variant, with stations and dayparts compared by name (new §6.1: `menu_places`, `menu_place_names`, `source_place_ids`); Compass direct for everything; no assumed menu schedule; product fields (§7.6) and allergens (§7.7, `store_allergen_rules`); D89–D100; R-PD-10–13 |
